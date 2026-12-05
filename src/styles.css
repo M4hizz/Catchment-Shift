@@ -627,6 +627,34 @@ body,
   accent-color: var(--teal-deep);
 }
 
+.manual-layout-settings {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.manual-layout-settings h3 {
+  margin: 0;
+  font-size: 0.84rem;
+}
+
+.reuse-assumption {
+  display: grid;
+  gap: 4px;
+}
+
+.reuse-assumption input[type='range'] {
+  width: 100%;
+  accent-color: var(--teal-deep);
+}
+
+.reuse-assumption p {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+
 .drawer-note {
   padding: 7px 9px;
   background: var(--surface);

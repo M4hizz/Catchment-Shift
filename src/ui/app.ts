@@ -17,7 +17,6 @@ import {
   CONTROL_CATALOG,
   RAIN_GARDEN_SPEC,
   createDefaultSiteConfigs,
-  findRoofBReuseThreshold,
   optimizeMixedRetrofit,
   simulateNetwork,
   tankAssignmentToPlan,
@@ -241,7 +240,7 @@ export class CatchmentShiftApp {
             <button type="button" id="btn-compare-other" class="btn btn--ghost">Compare other plans</button>
             <button type="button" id="btn-find-best-plan" class="btn btn--primary">Find best plan</button>
             <button type="button" id="btn-key" class="btn btn--ghost">Map key &amp; data</button>
-            <button type="button" id="btn-advanced" class="btn">Advanced settings</button>
+            <button type="button" id="btn-advanced" class="btn">Edit assumptions</button>
           </div>
         </header>
 
@@ -1118,11 +1117,7 @@ export class CatchmentShiftApp {
 
     const layoutPicker =
       this.state.planMode === 'teaching_3tank'
-        ? `<div class="layout-picker">
-            <button type="button" id="tl-pick-cd" class="btn ${isSameLayout(this.state.userAssignment, { primary: 'C', secondary: 'D' }) ? 'btn--active' : ''}" title="Last tank on Roof D">${renderLayoutBlocks({ primary: 'C', secondary: 'D' })}</button>
-            <button type="button" id="tl-pick-cb" class="btn ${isSameLayout(this.state.userAssignment, { primary: 'C', secondary: 'B' }) ? 'btn--active' : ''}" title="Last tank on Roof B">${renderLayoutBlocks({ primary: 'C', secondary: 'B' })}</button>
-            <button type="button" id="tl-undo" class="btn" ${this.state.undoStack.length === 0 ? 'disabled' : ''}>Undo</button>
-          </div>`
+        ? `<div class="layout-picker"><button type="button" id="tl-undo" class="btn" ${this.state.undoStack.length === 0 ? 'disabled' : ''}>Undo</button></div>`
         : '';
 
     this.timelineBarEl.innerHTML = `
@@ -1169,24 +1164,6 @@ export class CatchmentShiftApp {
       this.updateUI();
     });
 
-    this.timelineBarEl.querySelector('#tl-pick-cd')?.addEventListener('click', () => {
-      const cur = this.state.userAssignment;
-      const next: TankAssignment = { primary: 'C', secondary: 'D' };
-      if (!isSameLayout(cur, next)) {
-        this.state.undoStack = [...this.state.undoStack, cur];
-        this.state.userAssignment = next;
-        this.animateTankMove(cur, next);
-      }
-    });
-    this.timelineBarEl.querySelector('#tl-pick-cb')?.addEventListener('click', () => {
-      const cur = this.state.userAssignment;
-      const next: TankAssignment = { primary: 'C', secondary: 'B' };
-      if (!isSameLayout(cur, next)) {
-        this.state.undoStack = [...this.state.undoStack, cur];
-        this.state.userAssignment = next;
-        this.animateTankMove(cur, next);
-      }
-    });
     this.timelineBarEl.querySelector('#tl-undo')?.addEventListener('click', () => {
       if (this.state.undoStack.length === 0) return;
       const prev = this.state.undoStack[this.state.undoStack.length - 1];
@@ -1506,26 +1483,25 @@ export class CatchmentShiftApp {
         </div>
       `;
     } else if (panel === 'advanced') {
-      const curSim = simulateNetwork(this.state.sites, this.state.mixedPlan, RAINFALL_DATASETS.planning_oct, this.state.gardenAvailable);
-      const thresh = findRoofBReuseThreshold(this.state.sites, RAINFALL_DATASETS.two_storm_teaching);
-
       this.utilityDrawerEl.innerHTML = `
         <div class="drawer-head">
-          <h2 class="drawer-title">Advanced settings</h2>
+          <h2 class="drawer-title">Edit assumptions</h2>
           <button type="button" id="ut-close" class="close-btn">×</button>
         </div>
-        <div class="drawer-row">
-          <button type="button" id="adv-3tank" class="btn ${this.state.planMode === 'teaching_3tank' ? 'btn--active' : ''}">3-Tank mode</button>
-          <button type="button" id="adv-mixed" class="btn ${this.state.planMode === 'mixed_budget' ? 'btn--active' : ''}">Mixed budget</button>
-        </div>
-        <div class="drawer-row"><label>Roof B daily reuse</label><input id="adv-b-reuse" type="range" min="0" max="10000" step="500" value="${cubicMetresToLitres(this.state.sites.B.dailyReuseM3)}" /><strong>${formatLitres(this.state.sites.B.dailyReuseM3)}/day</strong></div>
-        <div class="drawer-note"><em>Winner flips when Roof B reuse exceeds ${formatLitres(thresh.dWinMaxDailyM3)}/day.</em></div>
-        <div class="drawer-row"><label>Budget</label><input id="adv-budget" type="range" min="50000" max="220000" step="10000" value="${this.state.budgetUsd}" /><strong>$${(this.state.budgetUsd / 1000).toFixed(0)}k</strong></div>
-        <div>Upfront est: <strong>$${(curSim.upfrontEstimateUsd / 1000).toFixed(0)}k</strong> · Upkeep: <em>~$${curSim.annualOmEstimateUsd.toLocaleString()}/yr</em></div>
-        <div class="drawer-row">
-          <button type="button" id="adv-garden" class="btn">${this.state.mixedPlan.installRainGarden ? '✓ Rain Garden G1' : '+ Rain Garden G1'}</button>
-        </div>
-        <button type="button" id="adv-reset" class="btn">Reset scenario defaults</button>
+        <section class="manual-layout-settings" aria-labelledby="manual-layout-title">
+          <h3 id="manual-layout-title">Manual layout</h3>
+          <div class="drawer-row">
+            <button type="button" id="adv-3tank" class="btn ${this.state.planMode === 'teaching_3tank' ? 'btn--active' : ''}" aria-pressed="${this.state.planMode === 'teaching_3tank'}">Three tanks</button>
+            <button type="button" id="adv-mixed" class="btn ${this.state.planMode === 'mixed_budget' ? 'btn--active' : ''}" aria-pressed="${this.state.planMode === 'mixed_budget'}">Custom retrofit</button>
+          </div>
+          <div class="reuse-assumption">
+            <div class="drawer-row"><label for="adv-b-reuse">Roof B water reuse</label><strong>${formatLitres(this.state.sites.B.dailyReuseM3)}/day</strong></div>
+            <input id="adv-b-reuse" type="range" min="0" max="10000" step="500" value="${cubicMetresToLitres(this.state.sites.B.dailyReuseM3)}" aria-describedby="adv-b-reuse-help" />
+            <p id="adv-b-reuse-help">How much stored rainwater Roof B can use each day between storms.</p>
+          </div>
+          <button type="button" id="adv-garden" class="btn" aria-pressed="${this.state.mixedPlan.installRainGarden}">${this.state.mixedPlan.installRainGarden ? '✓ Rain Garden G1' : '+ Rain Garden G1'}</button>
+          <button type="button" id="adv-reset" class="btn">Reset to defaults</button>
+        </section>
       `;
 
       this.utilityDrawerEl.querySelector('#adv-3tank')?.addEventListener('click', () => {
@@ -1541,11 +1517,6 @@ export class CatchmentShiftApp {
         this.state.sites = { ...this.state.sites, B: { ...this.state.sites.B, dailyReuseM3: litresToCubicMetres(Number((e.target as HTMLInputElement).value)) } };
         this.updateUI();
       });
-      this.utilityDrawerEl.querySelector('#adv-budget')?.addEventListener('input', (e) => {
-        this.invalidateOptimizerSearch();
-        this.state.budgetUsd = Number((e.target as HTMLInputElement).value);
-        this.updateUI();
-      });
       this.utilityDrawerEl.querySelector('#adv-garden')?.addEventListener('click', () => {
         this.state.planMode = 'mixed_budget';
         this.state.mixedPlan = { ...this.state.mixedPlan, installRainGarden: !this.state.mixedPlan.installRainGarden };
@@ -1553,10 +1524,19 @@ export class CatchmentShiftApp {
       });
       this.utilityDrawerEl.querySelector('#adv-reset')?.addEventListener('click', () => {
         this.stopReplayTimer();
+        this.invalidateOptimizerSearch();
         this.state.sites = createDefaultSiteConfigs(this.state.cityId);
+        this.state.planMode = 'teaching_3tank';
         this.state.userAssignment = { primary: 'C', secondary: 'B' };
         this.state.undoStack = [];
+        this.state.mixedPlan = {
+          controls: { A: 'none', B: 'cistern_40', C: 'cistern_40', D: 'none' },
+          installRainGarden: true,
+        };
+        this.state.gardenAvailable = true;
+        this.state.budgetUsd = 130000;
         this.state.stepIndex = 0;
+        this.state.stepProgress = 1;
         this.state.pausedBeforeStorm2 = false;
         this.state.camera = { ...DEFAULT_CAMERA };
         this.updateUI();
