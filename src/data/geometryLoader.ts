@@ -26,6 +26,19 @@ export interface BundledContextPayload {
     readonly name: string;
     readonly paths: readonly (readonly (readonly number[])[])[];
   }[];
+  readonly catchBasins?: readonly {
+    readonly objectId: number;
+    readonly assetId: number;
+    readonly descr: string;
+    readonly elevationM: number;
+    readonly lon: number;
+    readonly lat: number;
+  }[];
+  readonly contours?: readonly {
+    readonly objectId: number;
+    readonly elevationM: number;
+    readonly paths: readonly (readonly (readonly number[])[])[];
+  }[];
 }
 
 export interface ProjectedFootprint {
@@ -54,12 +67,40 @@ export interface ProjectedContextStreet {
   readonly pathsMeters: readonly Ring2D[];
 }
 
+export interface ProjectedCatchBasin {
+  readonly objectId: number;
+  readonly assetId: number;
+  readonly descr: string;
+  readonly elevationM: number;
+  readonly positionMeters: Point2D;
+}
+
+export interface ProjectedContour {
+  readonly objectId: number;
+  readonly elevationM: number;
+  readonly pathsMeters: readonly Ring2D[];
+}
+
+export interface BlockDrainageGeometry {
+  readonly pavedLotRingMeters: Ring2D;
+  readonly pavedLotCenterMeters: Point2D;
+  readonly gardenZoneRingMeters: Ring2D;
+  readonly gardenZoneCenterMeters: Point2D;
+  readonly southBasinCenterMeters: Point2D;
+  readonly southBasinElevM: number;
+  readonly northOutletCenterMeters: Point2D;
+  readonly northOutletElevM: number;
+}
+
 export interface FootprintGeometryDataset {
   readonly mode: 'real' | 'schematic';
   readonly viewLabel: string;
   readonly footprints: Record<RoofId, ProjectedFootprint>;
   readonly contextBuildings: readonly ProjectedContextBuilding[];
   readonly contextStreets: readonly ProjectedContextStreet[];
+  readonly contextCatchBasins: readonly ProjectedCatchBasin[];
+  readonly contextContours: readonly ProjectedContour[];
+  readonly blockDrainage: BlockDrainageGeometry;
   readonly boundsMeters: {
     readonly minX: number;
     readonly minY: number;
@@ -134,6 +175,18 @@ function computeBounds(rings: readonly Ring2D[]) {
   return { minX, minY, maxX, maxY };
 }
 
+function makeRectRing(cx: number, cy: number, w: number, h: number): Ring2D {
+  const hw = w / 2;
+  const hh = h / 2;
+  return [
+    [cx - hw, cy - hh],
+    [cx + hw, cy - hh],
+    [cx + hw, cy + hh],
+    [cx - hw, cy + hh],
+    [cx - hw, cy - hh],
+  ];
+}
+
 export function buildSchematicGeometry(
   roofs: readonly RoofScenarioConfig[],
 ): FootprintGeometryDataset {
@@ -152,16 +205,7 @@ export function buildSchematicGeometry(
 
     const cx = col * (maxWidth + cellGap) + maxWidth / 2;
     const cy = (1 - row) * (maxHeight + cellGap) + maxHeight / 2;
-    const hw = width / 2;
-    const hh = height / 2;
-
-    const ring: Ring2D = [
-      [cx - hw, cy - hh],
-      [cx + hw, cy - hh],
-      [cx + hw, cy + hh],
-      [cx - hw, cy + hh],
-      [cx - hw, cy - hh],
-    ];
+    const ring = makeRectRing(cx, cy, width, height);
 
     footprints[roof.id] = {
       roofId: roof.id,
@@ -169,12 +213,7 @@ export function buildSchematicGeometry(
       ringsMeters: [ring],
       centroidMeters: [cx, cy],
       schematicHeightM: roof.schematicHeightM,
-      boundsMeters: {
-        minX: cx - hw,
-        minY: cy - hh,
-        maxX: cx + hw,
-        maxY: cy + hh,
-      },
+      boundsMeters: computeBounds([ring]),
     };
   });
 
@@ -182,12 +221,30 @@ export function buildSchematicGeometry(
     Object.values(footprints).flatMap((fp) => fp.ringsMeters),
   );
 
+  const pavedCenter: Point2D = [
+    (allBounds.minX + allBounds.maxX) / 2,
+    allBounds.minY + 45,
+  ];
+  const gardenCenter: Point2D = [allBounds.maxX - 40, allBounds.minY + 35];
+
   return {
     mode: 'schematic',
     viewLabel: 'Schematic view',
     footprints,
     contextBuildings: [],
     contextStreets: [],
+    contextCatchBasins: [],
+    contextContours: [],
+    blockDrainage: {
+      pavedLotRingMeters: makeRectRing(pavedCenter[0], pavedCenter[1], 80, 60),
+      pavedLotCenterMeters: pavedCenter,
+      gardenZoneRingMeters: makeRectRing(gardenCenter[0], gardenCenter[1], 24, 15),
+      gardenZoneCenterMeters: gardenCenter,
+      southBasinCenterMeters: [allBounds.maxX - 10, allBounds.minY + 20],
+      southBasinElevM: 206.31,
+      northOutletCenterMeters: [allBounds.maxX + 20, allBounds.maxY],
+      northOutletElevM: 202.05,
+    },
     boundsMeters: allBounds,
   };
 }
@@ -252,8 +309,7 @@ export function loadFootprintGeometry(
     (b) => ({
       objectId: b.objectId,
       ringsMeters: b.rings.map((ring) => ring.map(projectPoint)),
-      // Deterministic subtle schematic height variation (5.5m - 8m)
-      schematicHeightM: 5.5 + ((b.objectId % 5) * 0.6),
+      schematicHeightM: 5.5 + (b.objectId % 5) * 0.6,
     }),
   );
 
@@ -263,9 +319,53 @@ export function loadFootprintGeometry(
     pathsMeters: s.paths.map((path) => path.map(projectPoint)),
   }));
 
-  const boundsMeters = computeBounds(
-    Object.values(footprints).flatMap((fp) => fp.ringsMeters),
+  const contextCatchBasins: ProjectedCatchBasin[] = (contextPayload.catchBasins ?? []).map(
+    (cb) => ({
+      objectId: cb.objectId,
+      assetId: cb.assetId,
+      descr: cb.descr,
+      elevationM: cb.elevationM,
+      positionMeters: projectPoint([cb.lon, cb.lat]),
+    }),
   );
+
+  const contextContours: ProjectedContour[] = (contextPayload.contours ?? []).map((c) => ({
+    objectId: c.objectId,
+    elevationM: c.elevationM,
+    pathsMeters: c.paths.map((path) => path.map(projectPoint)),
+  }));
+
+  // Locate real Brampton catch basins CB-61879 (south corridor) and CB-56838 (north corridor)
+  const cbSouth = contextCatchBasins.find((c) => c.assetId === 61879);
+  const cbNorth = contextCatchBasins.find((c) => c.assetId === 56838);
+
+  const southBasinPos: Point2D = cbSouth
+    ? cbSouth.positionMeters
+    : [-75, -355];
+  const northOutletPos: Point2D = cbNorth
+    ? cbNorth.positionMeters
+    : [305, 250];
+
+  // Modeled paved courtyard south-west of C draining downhill to CB-61879
+  const cCenter = footprints.C.centroidMeters;
+  const pavedCenter: Point2D = [cCenter[0] - 108, cCenter[1] - 115];
+  const pavedLotRingMeters: Ring2D = [
+    [pavedCenter[0] - 42, pavedCenter[1] - 24],
+    [pavedCenter[0] + 40, pavedCenter[1] - 20],
+    [pavedCenter[0] + 34, pavedCenter[1] + 22],
+    [pavedCenter[0] - 42, pavedCenter[1] + 18],
+    [pavedCenter[0] - 42, pavedCenter[1] - 24],
+  ];
+
+  // Feasible green-strip rain garden zone (180 m² footprint) east of CB-61879
+  const gardenCenter: Point2D = [southBasinPos[0] + 205, southBasinPos[1] - 32];
+  const gardenZoneRingMeters = makeRectRing(gardenCenter[0], gardenCenter[1], 24, 14);
+
+  const boundsMeters = computeBounds([
+    ...Object.values(footprints).flatMap((fp) => fp.ringsMeters),
+    pavedLotRingMeters,
+    gardenZoneRingMeters,
+  ]);
 
   return {
     mode: 'real',
@@ -273,6 +373,18 @@ export function loadFootprintGeometry(
     footprints,
     contextBuildings,
     contextStreets,
+    contextCatchBasins,
+    contextContours,
+    blockDrainage: {
+      pavedLotRingMeters,
+      pavedLotCenterMeters: pavedCenter,
+      gardenZoneRingMeters,
+      gardenZoneCenterMeters: gardenCenter,
+      southBasinCenterMeters: southBasinPos,
+      southBasinElevM: cbSouth?.elevationM ?? 206.31,
+      northOutletCenterMeters: northOutletPos,
+      northOutletElevM: cbNorth?.elevationM ?? 202.05,
+    },
     boundsMeters,
   };
 }

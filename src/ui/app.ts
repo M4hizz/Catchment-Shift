@@ -1,1096 +1,1363 @@
 import { loadFootprintGeometry, type FootprintGeometryDataset } from '../data/geometryLoader';
-import { SCENARIO_DEFAULTS, SCENARIO_ROOFS, type RoofId } from '../data/scenario';
+import { RAINFALL_DATASETS, type RainfallPeriodId } from '../data/rainfall';
+import { SCENARIO_ROOFS, type RoofId } from '../data/scenario';
 import {
   BASELINE_LAYOUT,
-  analyzeShareThreshold,
-  clampRainfall,
-  clampShare,
-  computeExclusionLoss,
-  computeLayoutDeltas,
-  evaluateLayout,
-  formatLayoutLabel,
   isSameLayout,
   previewTankTransfer,
   reconcileAssignmentWithAvailability,
   selectBiggestRoofsBaseline,
-  solveOptimalLayout,
   transferTankGroup,
-  type LayoutEvaluation,
   type RoofAssumption,
-  type RoofComparisonDelta,
-  type RoofEvaluation,
   type TankAssignment,
   type TankRole,
-  type ThresholdInsight,
 } from '../model/catchment';
 import {
-  NeighborhoodMapCanvas,
+  CONTROL_CATALOG,
+  RAIN_GARDEN_SPEC,
+  createDefaultSiteConfigs,
+  findRoofBReuseThreshold,
+  formatPlanLabel,
+  optimizeMixedRetrofit,
+  simulateNetwork,
+  tankAssignmentToPlan,
+  type ControlOptionId,
+  type DrainagePointId,
+  type RetrofitPlan,
+  type RouteFlowRecord,
+  type SimulationSummary,
+  type SiteConfig,
+} from '../model/network';
+import {
+  DrainageNeighborhoodCanvas,
   type ArmedMoveState,
   type DragState,
+  type MapClickHit,
   type TankMoveTransition,
 } from './mapRenderer';
 
+type WorkflowStep = 'trace' | 'build' | 'replay';
+type PlanMode = 'teaching_3tank' | 'mixed_budget';
+
+type InspectorSelection =
+  | { readonly kind: 'roof'; readonly roofId: RoofId }
+  | { readonly kind: 'outlet'; readonly outletId: DrainagePointId }
+  | { readonly kind: 'route'; readonly route: RouteFlowRecord }
+  | { readonly kind: 'paved' }
+  | { readonly kind: 'garden' }
+  | null;
+
 interface AppState {
-  rainfallMm: number;
-  playbackTargetMm: number;
+  step: WorkflowStep;
+  planMode: PlanMode;
+  sites: Record<RoofId, SiteConfig>;
+  gardenAvailable: boolean;
+  budgetUsd: number;
+
+  // Teaching 3-tank mode state
   userAssignment: TankAssignment;
   undoStack: TankAssignment[];
-  sharesByRoof: Record<RoofId, number>;
-  availableByRoof: Record<RoofId, boolean>;
-  selectedRoofId: RoofId | null;
+
+  // Mixed retrofit plan state
+  mixedPlan: RetrofitPlan;
+
+  // Storm & replay state
+  traceRainfallMm: number;
+  replayDatasetId: RainfallPeriodId;
+  replayStepIndex: number;
+  isPlayingReplay: boolean;
+  pausedBeforeStorm2: boolean;
+
+  // Map interaction state
+  selectedOutletId: DrainagePointId;
+  selection: InspectorSelection;
   hoveredRoofId: RoofId | null;
-  hoveredTankRole: TankRole | null;
   dragState: DragState | null;
   armedMove: ArmedMoveState | null;
   tankMoveTransition: TankMoveTransition | null;
-  previousLayout: LayoutEvaluation | null;
-  colorBlendProgress: number;
-  affectedDeltas: Record<RoofId, RoofComparisonDelta> | null;
-  isPlayingStorm: boolean;
 }
 
 const ROOF_ORDER: readonly RoofId[] = ['A', 'B', 'C', 'D'];
-const MOVE_ANIM_MS = 480;
-const STORM_PLAY_MS = 2200;
-
-function createInitialShares(): Record<RoofId, number> {
-  const shares = {} as Record<RoofId, number>;
-  for (const roof of SCENARIO_ROOFS) {
-    shares[roof.id] = roof.defaultConnectableShare;
-  }
-  return shares;
-}
-
-function createInitialAvailability(): Record<RoofId, boolean> {
-  return { A: true, B: true, C: true, D: true };
-}
-
-function buildRoofAssumptions(
-  sharesByRoof: Record<RoofId, number>,
-  availableByRoof: Record<RoofId, boolean>,
-): RoofAssumption[] {
-  return SCENARIO_ROOFS.map((roof) => ({
-    id: roof.id,
-    objectId: roof.objectId,
-    areaM2: roof.areaM2,
-    connectableShare: sharesByRoof[roof.id],
-    available: availableByRoof[roof.id],
-  }));
-}
 
 export class CatchmentShiftApp {
   private readonly root: HTMLElement;
   private readonly geometry: FootprintGeometryDataset;
   private state: AppState;
 
-  private mapCanvas!: NeighborhoodMapCanvas;
-  private canvasEl!: HTMLCanvasElement;
-  private animRafId: number | null = null;
-  private stormRafId: number | null = null;
+  private leftCanvas!: DrainageNeighborhoodCanvas;
+  private rightCanvas!: DrainageNeighborhoodCanvas;
+  private leftCanvasEl!: HTMLCanvasElement;
+  private rightCanvasEl!: HTMLCanvasElement;
+  private resizeObserver!: ResizeObserver;
+
+  private replayTimerId: number | null = null;
+  private moveRafId: number | null = null;
   private pointerDownPos: { x: number; y: number } | null = null;
 
-  private yourValEl!: HTMLElement;
-  private yourLayoutEl!: HTMLElement;
-  private yourSubEl!: HTMLElement;
-  private bestValEl!: HTMLElement;
-  private bestLayoutEl!: HTMLElement;
-  private bestSubEl!: HTMLElement;
-
-  private findBestBtn!: HTMLButtonElement;
-  private undoBtn!: HTMLButtonElement;
-  private resetBtn!: HTMLButtonElement;
-  private statusBannerEl!: HTMLElement;
-
-  private playStormBtn!: HTMLButtonElement;
-  private rainSlider!: HTMLInputElement;
-  private rainReadoutEl!: HTMLElement;
-  private preset10Btn!: HTMLButtonElement;
-  private preset30Btn!: HTMLButtonElement;
-  private legendCardEl!: HTMLElement;
-
-  private roofPanelEl!: HTMLElement;
-  private panelTitleEl!: HTMLElement;
-  private panelMetaEl!: HTMLElement;
-  private panelCloseBtn!: HTMLButtonElement;
-  private flowDiagramEl!: HTMLElement;
-  private shareSlider!: HTMLInputElement;
-  private sharePctEl!: HTMLElement;
-  private availableCheckbox!: HTMLInputElement;
-  private panelMoveBtn!: HTMLButtonElement;
-  private exclusionBadgeEl!: HTMLElement;
-  private thresholdBoxEl!: HTMLElement;
+  private stepBtns: Record<WorkflowStep, HTMLButtonElement> = {} as Record<
+    WorkflowStep,
+    HTMLButtonElement
+  >;
+  private toolbarEl!: HTMLElement;
+  private mapsRowEl!: HTMLElement;
+  private rightCardEl!: HTMLElement;
+  private leftHeadEl!: HTMLElement;
+  private rightHeadEl!: HTMLElement;
+  private drawerEl!: HTMLElement;
+  private bottomStripEl!: HTMLElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
     this.geometry = loadFootprintGeometry(SCENARIO_ROOFS);
+    const defaultSites = createDefaultSiteConfigs();
+
     this.state = {
-      rainfallMm: SCENARIO_DEFAULTS.rainfallMm,
-      playbackTargetMm: SCENARIO_DEFAULTS.rainfallMm,
+      step: 'trace',
+      planMode: 'teaching_3tank',
+      sites: defaultSites,
+      gardenAvailable: true,
+      budgetUsd: 130000,
       userAssignment: { ...BASELINE_LAYOUT },
       undoStack: [],
-      sharesByRoof: createInitialShares(),
-      availableByRoof: createInitialAvailability(),
-      selectedRoofId: null,
+      mixedPlan: {
+        controls: { A: 'none', B: 'cistern_40', C: 'cistern_40', D: 'none' },
+        installRainGarden: true,
+      },
+      traceRainfallMm: 10,
+      replayDatasetId: 'two_storm_teaching',
+      replayStepIndex: 0,
+      isPlayingReplay: false,
+      pausedBeforeStorm2: false,
+      selectedOutletId: 'CB-61879',
+      selection: null,
       hoveredRoofId: null,
-      hoveredTankRole: null,
       dragState: null,
       armedMove: null,
       tankMoveTransition: null,
-      previousLayout: null,
-      colorBlendProgress: 1,
-      affectedDeltas: null,
-      isPlayingStorm: false,
     };
 
     this.renderShell();
+    this.setupCanvases();
     this.bindEvents();
-    this.setupCanvas();
+    this.startRoutePulse();
     this.updateUI();
   }
 
   private renderShell(): void {
     this.root.innerHTML = `
-      <div class="scene-root">
-        <canvas
-          id="neighborhood-canvas"
-          class="neighborhood-canvas"
-          tabindex="0"
-          aria-label="Interactive Brampton neighbourhood stormwater planning map. Drag tank groups between roofs or click a roof to inspect."
-        ></canvas>
-
-        <header class="hud-top">
-          <div class="hud-card brand-card">
-            <div class="brand-row">
-              <h1>Catchment Shift</h1>
-              <span class="brand-hint">Drag tank groups between roofs · Click a roof to inspect</span>
-            </div>
-            <div class="brand-meta">
-              <span>Brampton footprints (area proxy) &amp; street network · Schematic building heights</span>
-              <a href="${SCENARIO_DEFAULTS.dataSourceUrl}" target="_blank" rel="noreferrer noopener">City GIS data</a>
-            </div>
+      <div class="app-shell">
+        <header class="top-header">
+          <div class="brand-group">
+            <h1>Catchment Shift</h1>
+            <span class="brand-tag">Brampton block stormwater retrofit planner</span>
           </div>
 
-          <div class="hud-card score-actions-card" aria-live="polite">
-            <div class="score-pair">
-              <div class="score-pill">
-                <span class="score-label">Your placement</span>
-                <div class="score-main">
-                  <span id="your-val" class="score-val"></span>
-                  <span id="your-layout" class="score-layout"></span>
-                </div>
-                <span id="your-sub" class="score-sub"></span>
-              </div>
+          <nav class="step-nav" aria-label="Planning workflow">
+            <button type="button" class="step-btn" data-step="trace">1. Trace runoff</button>
+            <button type="button" class="step-btn" data-step="build">2. Build a plan</button>
+            <button type="button" class="step-btn" data-step="replay">3. Replay storms</button>
+          </nav>
 
-              <div class="score-pill score-pill--best">
-                <span class="score-label">Best placement</span>
-                <div class="score-main">
-                  <span id="best-val" class="score-val"></span>
-                  <span id="best-layout" class="score-layout"></span>
-                </div>
-                <span id="best-sub" class="score-sub"></span>
-              </div>
-            </div>
-
-            <div class="hud-buttons">
-              <button type="button" id="btn-find-best" class="btn btn--primary">Find best placement</button>
-              <button type="button" id="btn-undo" class="btn">Undo</button>
-              <button type="button" id="btn-reset" class="btn">Reset</button>
-            </div>
+          <div class="evidence-legend">
+            <span class="ev-item"><span class="ev-line"></span>Mapped asset</span>
+            <span class="ev-item"><span class="ev-line ev-line--dashed"></span>Terrain-inferred</span>
+            <span class="ev-item"><span class="ev-line ev-line--dotted"></span>Assumed connection</span>
+            <a href="https://services3.arcgis.com/rl7ACuZkiFsmDA2g/arcgis/rest/services" target="_blank" rel="noreferrer noopener">Brampton GIS</a>
           </div>
         </header>
 
-        <div id="status-banner" class="status-banner" hidden></div>
+        <section id="step-toolbar" class="step-toolbar" aria-live="polite"></section>
 
-        <aside id="roof-panel" class="roof-panel" aria-label="Selected roof flow and assumptions" hidden>
-          <div class="roof-panel-header">
-            <div>
-              <h2 id="panel-title" class="roof-panel-title"></h2>
-              <div id="panel-meta" class="roof-panel-meta"></div>
-            </div>
-            <button type="button" id="btn-close-panel" class="close-btn" aria-label="Close roof panel">×</button>
+        <main class="workspace">
+          <div id="maps-row" class="maps-row">
+            <article id="left-card" class="map-card">
+              <div id="left-head" class="map-card-head"></div>
+              <div class="canvas-wrap">
+                <canvas id="canvas-left" class="map-canvas" tabindex="0" aria-label="Primary drainage map"></canvas>
+              </div>
+            </article>
+
+            <article id="right-card" class="map-card" hidden>
+              <div id="right-head" class="map-card-head"></div>
+              <div class="canvas-wrap">
+                <canvas id="canvas-right" class="map-canvas" tabindex="0" aria-label="Comparison retrofit map"></canvas>
+              </div>
+            </article>
           </div>
 
-          <div id="flow-diagram" class="flow-diagram"></div>
+          <aside id="inspector-drawer" class="inspector-drawer" aria-label="Site and route inspector" hidden></aside>
+        </main>
 
-          <div class="panel-controls">
-            <button type="button" id="btn-panel-move" class="btn panel-move-btn" hidden></button>
-
-            <div class="share-row">
-              <label for="share-slider">Connectable share</label>
-              <input id="share-slider" type="range" min="0" max="100" step="1" />
-              <span id="share-pct" class="share-pct"></span>
-            </div>
-
-            <label class="availability-toggle">
-              <input id="toggle-available" type="checkbox" />
-              <span>Available for installation</span>
-            </label>
-
-            <div id="exclusion-badge" class="exclusion-badge" hidden></div>
-          </div>
-
-          <div id="threshold-box" class="threshold-box"></div>
-        </aside>
-
-        <footer class="hud-bottom">
-          <div class="scrubber-card" aria-label="Cumulative storm scrubber">
-            <button type="button" id="btn-play-storm" class="btn">Play storm</button>
-            <label for="rain-slider">Cumulative rainfall</label>
-            <input
-              id="rain-slider"
-              type="range"
-              min="${SCENARIO_DEFAULTS.minRainfallMm}"
-              max="${SCENARIO_DEFAULTS.maxRainfallMm}"
-              step="0.5"
-              value="${this.state.rainfallMm}"
-            />
-            <span id="rain-readout" class="rain-readout"></span>
-            <button type="button" id="btn-preset-10" class="btn btn--preset">10 mm</button>
-            <button type="button" id="btn-preset-30" class="btn btn--preset">30 mm</button>
-          </div>
-
-          <div id="legend-card" class="legend-card"></div>
-        </footer>
+        <footer id="bottom-strip" class="bottom-strip"></footer>
       </div>
     `;
 
-    this.canvasEl = this.root.querySelector('#neighborhood-canvas')!;
-    this.yourValEl = this.root.querySelector('#your-val')!;
-    this.yourLayoutEl = this.root.querySelector('#your-layout')!;
-    this.yourSubEl = this.root.querySelector('#your-sub')!;
-    this.bestValEl = this.root.querySelector('#best-val')!;
-    this.bestLayoutEl = this.root.querySelector('#best-layout')!;
-    this.bestSubEl = this.root.querySelector('#best-sub')!;
-
-    this.findBestBtn = this.root.querySelector('#btn-find-best')!;
-    this.undoBtn = this.root.querySelector('#btn-undo')!;
-    this.resetBtn = this.root.querySelector('#btn-reset')!;
-    this.statusBannerEl = this.root.querySelector('#status-banner')!;
-
-    this.playStormBtn = this.root.querySelector('#btn-play-storm')!;
-    this.rainSlider = this.root.querySelector('#rain-slider')!;
-    this.rainReadoutEl = this.root.querySelector('#rain-readout')!;
-    this.preset10Btn = this.root.querySelector('#btn-preset-10')!;
-    this.preset30Btn = this.root.querySelector('#btn-preset-30')!;
-    this.legendCardEl = this.root.querySelector('#legend-card')!;
-
-    this.roofPanelEl = this.root.querySelector('#roof-panel')!;
-    this.panelTitleEl = this.root.querySelector('#panel-title')!;
-    this.panelMetaEl = this.root.querySelector('#panel-meta')!;
-    this.panelCloseBtn = this.root.querySelector('#btn-close-panel')!;
-    this.flowDiagramEl = this.root.querySelector('#flow-diagram')!;
-    this.shareSlider = this.root.querySelector('#share-slider')!;
-    this.sharePctEl = this.root.querySelector('#share-pct')!;
-    this.availableCheckbox = this.root.querySelector('#toggle-available')!;
-    this.panelMoveBtn = this.root.querySelector('#btn-panel-move')!;
-    this.exclusionBadgeEl = this.root.querySelector('#exclusion-badge')!;
-    this.thresholdBoxEl = this.root.querySelector('#threshold-box')!;
+    for (const step of ['trace', 'build', 'replay'] as const) {
+      this.stepBtns[step] = this.root.querySelector(`.step-btn[data-step="${step}"]`)!;
+    }
+    this.toolbarEl = this.root.querySelector('#step-toolbar')!;
+    this.mapsRowEl = this.root.querySelector('#maps-row')!;
+    this.rightCardEl = this.root.querySelector('#right-card')!;
+    this.leftHeadEl = this.root.querySelector('#left-head')!;
+    this.rightHeadEl = this.root.querySelector('#right-head')!;
+    this.leftCanvasEl = this.root.querySelector('#canvas-left')!;
+    this.rightCanvasEl = this.root.querySelector('#canvas-right')!;
+    this.drawerEl = this.root.querySelector('#inspector-drawer')!;
+    this.bottomStripEl = this.root.querySelector('#bottom-strip')!;
   }
 
-  private setupCanvas(): void {
-    this.mapCanvas = new NeighborhoodMapCanvas(this.canvasEl, this.geometry);
+  private setupCanvases(): void {
+    this.leftCanvas = new DrainageNeighborhoodCanvas(this.leftCanvasEl, this.geometry);
+    this.rightCanvas = new DrainageNeighborhoodCanvas(this.rightCanvasEl, this.geometry);
 
-    const resizeObserver = new ResizeObserver(() => {
-      const rect = this.canvasEl.getBoundingClientRect();
-      this.mapCanvas.resize(rect.width, rect.height);
-      this.renderMap();
+    const resizeAll = () => {
+      const lr = this.leftCanvasEl.parentElement!.getBoundingClientRect();
+      this.leftCanvas.resize(lr.width, lr.height);
+      if (!this.rightCardEl.hidden) {
+        const rr = this.rightCanvasEl.parentElement!.getBoundingClientRect();
+        this.rightCanvas.resize(rr.width, rr.height);
+      }
+      this.renderMaps();
+    };
+
+    this.resizeObserver = new ResizeObserver(resizeAll);
+    this.resizeObserver.observe(this.leftCanvasEl.parentElement!);
+    this.resizeObserver.observe(this.rightCanvasEl.parentElement!);
+
+    this.attachCanvasHandlers(this.leftCanvasEl, this.leftCanvas, false);
+    this.attachCanvasHandlers(this.rightCanvasEl, this.rightCanvas, true);
+  }
+
+  private attachCanvasHandlers(
+    canvasEl: HTMLCanvasElement,
+    renderer: DrainageNeighborhoodCanvas,
+    isInteractivePlanCanvas: boolean,
+  ): void {
+    canvasEl.addEventListener('pointerdown', (e) => {
+      const draggable = this.getDraggableAssignmentFor(isInteractivePlanCanvas);
+      const hit = renderer.hitTest(e.clientX, e.clientY, draggable);
+      const rect = canvasEl.getBoundingClientRect();
+      const coords = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+      this.pointerDownPos = coords;
+
+      if (hit?.kind === 'tank' && draggable) {
+        this.state.dragState = {
+          role: hit.role,
+          sourceRoofId: hit.roofId,
+          pointerX: coords.x,
+          pointerY: coords.y,
+          isDragging: false,
+          hoverTargetRoofId: null,
+          previewText: null,
+        };
+        canvasEl.setPointerCapture(e.pointerId);
+      }
     });
-    resizeObserver.observe(this.canvasEl);
 
-    this.canvasEl.addEventListener('pointerdown', (e) => this.handlePointerDown(e));
-    window.addEventListener('pointermove', (e) => this.handlePointerMove(e));
-    window.addEventListener('pointerup', (e) => this.handlePointerUp(e));
+    canvasEl.addEventListener('pointermove', (e) => {
+      const draggable = this.getDraggableAssignmentFor(isInteractivePlanCanvas);
+      const rect = canvasEl.getBoundingClientRect();
+      const coords = { x: e.clientX - rect.left, y: e.clientY - rect.top };
 
-    this.canvasEl.addEventListener('keydown', (e) => {
+      if (this.state.dragState && this.pointerDownPos && isInteractivePlanCanvas) {
+        const dist = Math.hypot(
+          coords.x - this.pointerDownPos.x,
+          coords.y - this.pointerDownPos.y,
+        );
+        const isDragging = this.state.dragState.isDragging || dist > 5;
+        let hoverTarget: RoofId | null = null;
+        let previewText: string | null = null;
+
+        if (isDragging) {
+          const hit = renderer.hitTest(e.clientX, e.clientY, null);
+          if (
+            hit?.kind === 'roof' &&
+            this.state.sites[hit.roofId].available &&
+            hit.roofId !== this.state.dragState.sourceRoofId
+          ) {
+            hoverTarget = hit.roofId;
+            previewText = this.buildDragPreview(this.state.dragState.role, hit.roofId);
+          }
+        }
+        this.state.dragState = {
+          ...this.state.dragState,
+          pointerX: coords.x,
+          pointerY: coords.y,
+          isDragging,
+          hoverTargetRoofId: hoverTarget,
+          previewText,
+        };
+        canvasEl.style.cursor = isDragging ? 'grabbing' : 'grab';
+        this.renderMaps();
+        return;
+      }
+
+      const hit = renderer.hitTest(e.clientX, e.clientY, draggable);
+      if (this.state.armedMove && isInteractivePlanCanvas) {
+        const target =
+          hit?.kind === 'roof' &&
+          this.state.sites[hit.roofId].available &&
+          hit.roofId !== this.state.armedMove.sourceRoofId
+            ? hit.roofId
+            : null;
+        const previewText = target
+          ? this.buildDragPreview(this.state.armedMove.role, target)
+          : null;
+        if (target !== this.state.armedMove.hoverTargetRoofId) {
+          this.state.armedMove = {
+            ...this.state.armedMove,
+            hoverTargetRoofId: target,
+            previewText,
+          };
+          canvasEl.style.cursor = target ? 'pointer' : 'default';
+          this.renderMaps();
+        }
+        return;
+      }
+
+      const hoverRoof = hit?.kind === 'roof' ? hit.roofId : null;
+      if (hoverRoof !== this.state.hoveredRoofId) {
+        this.state.hoveredRoofId = hoverRoof;
+        this.renderMaps();
+      }
+      canvasEl.style.cursor = hit?.kind === 'tank' ? 'grab' : hit ? 'pointer' : 'default';
+    });
+
+    canvasEl.addEventListener('pointerup', (e) => {
+      if (this.state.dragState) {
+        const drag = this.state.dragState;
+        this.state.dragState = null;
+        this.pointerDownPos = null;
+        canvasEl.style.cursor = 'default';
+
+        if (drag.isDragging) {
+          if (drag.hoverTargetRoofId) {
+            this.commitUserTankMove(drag.role, drag.hoverTargetRoofId, false);
+          } else {
+            this.renderMaps();
+          }
+          return;
+        }
+
+        // Short click on tank tray arms click-to-move
+        this.state.armedMove =
+          this.state.armedMove?.role === drag.role
+            ? null
+            : {
+                role: drag.role,
+                sourceRoofId: drag.sourceRoofId,
+                hoverTargetRoofId: null,
+                previewText: null,
+              };
+        this.updateUI();
+        return;
+      }
+
+      if (!this.pointerDownPos) return;
+      const start = this.pointerDownPos;
+      this.pointerDownPos = null;
+      const rect = canvasEl.getBoundingClientRect();
+      if (Math.hypot(e.clientX - rect.left - start.x, e.clientY - rect.top - start.y) > 8) return;
+
+      const hit = renderer.hitTest(e.clientX, e.clientY, null);
+      if (this.state.armedMove && isInteractivePlanCanvas) {
+        if (
+          hit?.kind === 'roof' &&
+          this.state.sites[hit.roofId].available &&
+          hit.roofId !== this.state.armedMove.sourceRoofId
+        ) {
+          this.commitUserTankMove(this.state.armedMove.role, hit.roofId, true);
+        } else {
+          this.state.armedMove = null;
+          this.updateUI();
+        }
+        return;
+      }
+
+      this.handleMapSelectionHit(hit);
+    });
+
+    canvasEl.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (this.state.armedMove) {
           this.state.armedMove = null;
           this.updateUI();
-        } else if (this.state.selectedRoofId) {
-          this.state.selectedRoofId = null;
+        } else if (this.state.selection) {
+          this.state.selection = null;
           this.updateUI();
         }
         return;
       }
-
       const upper = e.key.toUpperCase() as RoofId;
       if (this.state.armedMove && ROOF_ORDER.includes(upper)) {
         e.preventDefault();
-        if (
-          this.state.availableByRoof[upper] &&
-          upper !== this.state.armedMove.sourceRoofId
-        ) {
-          this.commitUserTransfer(this.state.armedMove.role, upper);
+        if (this.state.sites[upper].available && upper !== this.state.armedMove.sourceRoofId) {
+          this.commitUserTankMove(this.state.armedMove.role, upper, true);
         }
-        return;
-      }
-
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-        e.preventDefault();
-        const cur = this.state.selectedRoofId
-          ? ROOF_ORDER.indexOf(this.state.selectedRoofId)
-          : -1;
-        const nextIdx =
-          e.key === 'ArrowRight'
-            ? (cur + 1) % ROOF_ORDER.length
-            : (cur - 1 + ROOF_ORDER.length) % ROOF_ORDER.length;
-        this.state.selectedRoofId = ROOF_ORDER[nextIdx];
-        this.updateUI();
       }
     });
   }
 
-  private getCanvasCoords(clientX: number, clientY: number): { x: number; y: number } {
-    const rect = this.canvasEl.getBoundingClientRect();
-    return { x: clientX - rect.left, y: clientY - rect.top };
+  private handleMapSelectionHit(hit: MapClickHit): void {
+    if (!hit) {
+      this.state.selection = null;
+      this.updateUI();
+      return;
+    }
+    if (hit.kind === 'outlet') {
+      this.state.selectedOutletId = hit.outletId;
+      this.state.selection = { kind: 'outlet', outletId: hit.outletId };
+    } else if (hit.kind === 'roof') {
+      this.state.selection = { kind: 'roof', roofId: hit.roofId };
+    } else if (hit.kind === 'paved') {
+      this.state.selection = { kind: 'paved' };
+    } else if (hit.kind === 'garden') {
+      this.state.selection = { kind: 'garden' };
+    } else if (hit.kind === 'route') {
+      this.state.selection = { kind: 'route', route: hit.route };
+    }
+    this.updateUI();
   }
 
-  private buildPreviewText(role: TankRole, targetRoofId: RoofId): string {
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
+  private bindEvents(): void {
+    for (const step of ['trace', 'build', 'replay'] as const) {
+      this.stepBtns[step].addEventListener('click', () => {
+        this.stopReplayTimer();
+        this.state.step = step;
+        this.state.armedMove = null;
+        if (step === 'build' && this.state.selection?.kind === 'outlet') {
+          this.state.selection = null;
+        }
+        if (step === 'replay') {
+          this.state.replayStepIndex = 0;
+          this.state.pausedBeforeStorm2 = false;
+        }
+        this.updateUI();
+        requestAnimationFrame(() => {
+          const lr = this.leftCanvasEl.parentElement!.getBoundingClientRect();
+          this.leftCanvas.resize(lr.width, lr.height);
+          if (!this.rightCardEl.hidden) {
+            const rr = this.rightCanvasEl.parentElement!.getBoundingClientRect();
+            this.rightCanvas.resize(rr.width, rr.height);
+          }
+          this.renderMaps();
+        });
+      });
+    }
+  }
+
+  private startRoutePulse(): void {
+    const tick = () => {
+      if (this.state.step === 'trace' || this.state.step === 'replay') {
+        this.renderMaps();
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  private getDraggableAssignmentFor(isRightCanvas: boolean): TankAssignment | null {
+    if (
+      this.state.step === 'build' &&
+      this.state.planMode === 'teaching_3tank' &&
+      isRightCanvas
+    ) {
+      return this.reconcileUserAssignment();
+    }
+    return null;
+  }
+
+  private reconcileUserAssignment(): TankAssignment | null {
+    const roofs: RoofAssumption[] = ROOF_ORDER.map((id) => ({
+      id,
+      objectId: this.state.sites[id].objectId,
+      areaM2: this.state.sites[id].areaM2,
+      connectableShare: this.state.sites[id].connectableShare,
+      available: this.state.sites[id].available,
+    }));
+    const rec = reconcileAssignmentWithAvailability(roofs, this.state.userAssignment);
+    if (rec && !isSameLayout(rec, this.state.userAssignment)) {
+      this.state.userAssignment = rec;
+    }
+    return rec;
+  }
+
+  private buildDragPreview(role: TankRole, targetRoofId: RoofId): string {
+    const roofs: RoofAssumption[] = ROOF_ORDER.map((id) => ({
+      id,
+      objectId: this.state.sites[id].objectId,
+      areaM2: this.state.sites[id].areaM2,
+      connectableShare: this.state.sites[id].connectableShare,
+      available: this.state.sites[id].available,
+    }));
     const preview = previewTankTransfer(
       roofs,
       this.state.userAssignment,
       role,
       targetRoofId,
-      this.state.rainfallMm,
-      {
-        runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-        tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
-      },
+      10,
+      { runoffCoefficient: 0.9, tankCapacityM3: 40 },
     );
-    const sign = preview.captureDeltaM3 >= 0 ? '+' : '−';
-    return `${formatLayoutLabel(preview.nextAssignment)} · ${preview.nextCapturedM3.toFixed(1)} m³ (${sign}${Math.abs(preview.captureDeltaM3).toFixed(1)} m³)`;
-  }
-
-  private handlePointerDown(event: PointerEvent): void {
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
+    const twoStorm = simulateNetwork(
+      this.state.sites,
+      tankAssignmentToPlan(preview.nextAssignment),
+      RAINFALL_DATASETS.two_storm_teaching,
+      false,
     );
-    const activeAssignment = reconcileAssignmentWithAvailability(
-      roofs,
-      this.state.userAssignment,
-    );
-    const hit = this.mapCanvas.hitTest(
-      event.clientX,
-      event.clientY,
-      activeAssignment,
-      activeAssignment !== null,
-    );
-
-    if (hit?.kind === 'tank') {
-      const coords = this.getCanvasCoords(event.clientX, event.clientY);
-      this.pointerDownPos = coords;
-      this.state.dragState = {
-        role: hit.role,
-        sourceRoofId: hit.roofId,
-        pointerX: coords.x,
-        pointerY: coords.y,
-        isDragging: false,
-        hoverTargetRoofId: null,
-        previewText: null,
-      };
-      this.canvasEl.setPointerCapture(event.pointerId);
-      return;
-    }
-
-    this.pointerDownPos = this.getCanvasCoords(event.clientX, event.clientY);
+    return `Drop → ${preview.nextAssignment.primary}×2 + ${preview.nextAssignment.secondary}×1 · ${twoStorm.totalCapturedOnceM3.toFixed(1)} m³ (2-storm)`;
   }
 
-  private handlePointerMove(event: PointerEvent): void {
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
-    const activeAssignment = reconcileAssignmentWithAvailability(
-      roofs,
-      this.state.userAssignment,
-    );
-
-    if (this.state.dragState && this.pointerDownPos) {
-      const coords = this.getCanvasCoords(event.clientX, event.clientY);
-      const dist = Math.hypot(
-        coords.x - this.pointerDownPos.x,
-        coords.y - this.pointerDownPos.y,
-      );
-      const isDragging = this.state.dragState.isDragging || dist > 5;
-
-      let hoverTargetRoofId: RoofId | null = null;
-      let previewText: string | null = null;
-
-      if (isDragging) {
-        const hit = this.mapCanvas.hitTest(event.clientX, event.clientY, null, false);
-        if (
-          hit?.kind === 'roof' &&
-          this.state.availableByRoof[hit.roofId] &&
-          hit.roofId !== this.state.dragState.sourceRoofId
-        ) {
-          hoverTargetRoofId = hit.roofId;
-          previewText = this.buildPreviewText(this.state.dragState.role, hit.roofId);
-        }
-      }
-
-      this.state.dragState = {
-        ...this.state.dragState,
-        pointerX: coords.x,
-        pointerY: coords.y,
-        isDragging,
-        hoverTargetRoofId,
-        previewText,
-      };
-      this.canvasEl.style.cursor = isDragging ? 'grabbing' : 'grab';
-      this.renderMap();
-      return;
-    }
-
-    // Hover feedback when armed or idle
-    const hit = this.mapCanvas.hitTest(
-      event.clientX,
-      event.clientY,
-      activeAssignment,
-      activeAssignment !== null,
-    );
-
-    if (this.state.armedMove) {
-      const targetRoof =
-        hit?.kind === 'roof' &&
-        this.state.availableByRoof[hit.roofId] &&
-        hit.roofId !== this.state.armedMove.sourceRoofId
-          ? hit.roofId
-          : null;
-      const previewText = targetRoof
-        ? this.buildPreviewText(this.state.armedMove.role, targetRoof)
-        : null;
-
-      if (targetRoof !== this.state.armedMove.hoverTargetRoofId) {
-        this.state.armedMove = {
-          ...this.state.armedMove,
-          hoverTargetRoofId: targetRoof,
-          previewText,
-        };
-        this.canvasEl.style.cursor = targetRoof ? 'pointer' : 'default';
-        this.renderMap();
-      }
-      return;
-    }
-
-    const nextHoverRoof = hit?.kind === 'roof' ? hit.roofId : null;
-    const nextHoverTank = hit?.kind === 'tank' ? hit.role : null;
-
-    if (
-      nextHoverRoof !== this.state.hoveredRoofId ||
-      nextHoverTank !== this.state.hoveredTankRole
-    ) {
-      this.state.hoveredRoofId = nextHoverRoof;
-      this.state.hoveredTankRole = nextHoverTank;
-      this.canvasEl.style.cursor = nextHoverTank
-        ? 'grab'
-        : nextHoverRoof
-          ? 'pointer'
-          : 'default';
-      this.renderMap();
-    }
-  }
-
-  private handlePointerUp(event: PointerEvent): void {
-    if (this.state.dragState) {
-      const drag = this.state.dragState;
-      this.state.dragState = null;
-      this.pointerDownPos = null;
-      this.canvasEl.style.cursor = 'default';
-
-      if (drag.isDragging) {
-        if (drag.hoverTargetRoofId) {
-          this.commitUserTransfer(drag.role, drag.hoverTargetRoofId, false);
-        } else {
-          this.renderMap();
-        }
-        return;
-      }
-
-      // Short click on a tank tray -> toggle click-to-move arming
-      if (this.state.armedMove?.role === drag.role) {
-        this.state.armedMove = null;
-      } else {
-        this.state.armedMove = {
-          role: drag.role,
-          sourceRoofId: drag.sourceRoofId,
-          hoverTargetRoofId: null,
-          previewText: null,
-        };
-      }
-      this.updateUI();
-      return;
-    }
-
-    if (!this.pointerDownPos) return;
-    const start = this.pointerDownPos;
-    this.pointerDownPos = null;
-    const end = this.getCanvasCoords(event.clientX, event.clientY);
-    if (Math.hypot(end.x - start.x, end.y - start.y) > 8) return;
-
-    const hit = this.mapCanvas.hitTest(event.clientX, event.clientY, null, false);
-    if (this.state.armedMove) {
-      if (
-        hit?.kind === 'roof' &&
-        this.state.availableByRoof[hit.roofId] &&
-        hit.roofId !== this.state.armedMove.sourceRoofId
-      ) {
-        this.commitUserTransfer(this.state.armedMove.role, hit.roofId, true);
-      } else {
-        this.state.armedMove = null;
-        this.updateUI();
-      }
-      return;
-    }
-
-    this.state.selectedRoofId = hit?.kind === 'roof' ? hit.roofId : null;
-    this.updateUI();
-  }
-
-  private bindEvents(): void {
-    this.findBestBtn.addEventListener('click', () => this.applyBestPlacement());
-    this.undoBtn.addEventListener('click', () => this.undoLastPlacement());
-    this.resetBtn.addEventListener('click', () => this.resetAll());
-
-    this.playStormBtn.addEventListener('click', () => this.toggleStormPlayback());
-    this.rainSlider.addEventListener('input', () => {
-      this.stopStormPlayback();
-      const val = clampRainfall(
-        Number(this.rainSlider.value),
-        SCENARIO_DEFAULTS.minRainfallMm,
-        SCENARIO_DEFAULTS.maxRainfallMm,
-      );
-      this.state.rainfallMm = val;
-      if (val > 0) this.state.playbackTargetMm = val;
-      this.state.affectedDeltas = null;
-      this.updateUI();
-    });
-
-    this.preset10Btn.addEventListener('click', () => this.setRainfallPreset(10));
-    this.preset30Btn.addEventListener('click', () => this.setRainfallPreset(30));
-
-    this.panelCloseBtn.addEventListener('click', () => {
-      this.state.selectedRoofId = null;
-      this.updateUI();
-    });
-
-    this.panelMoveBtn.addEventListener('click', () => {
-      const roofId = this.state.selectedRoofId;
-      if (!roofId) return;
-      const role: TankRole | null =
-        this.state.userAssignment.primary === roofId
-          ? 'primary'
-          : this.state.userAssignment.secondary === roofId
-            ? 'secondary'
-            : null;
-      if (!role) return;
-      this.state.armedMove = {
-        role,
-        sourceRoofId: roofId,
-        hoverTargetRoofId: null,
-        previewText: null,
-      };
-      this.updateUI();
-    });
-
-    this.shareSlider.addEventListener('input', () => {
-      if (!this.state.selectedRoofId) return;
-      this.stopAnimations();
-      this.state.sharesByRoof = {
-        ...this.state.sharesByRoof,
-        [this.state.selectedRoofId]: clampShare(Number(this.shareSlider.value) / 100),
-      };
-      this.state.affectedDeltas = null;
-      this.updateUI();
-    });
-
-    this.availableCheckbox.addEventListener('change', () => {
-      if (!this.state.selectedRoofId) return;
-      this.stopAnimations();
-      this.state.availableByRoof = {
-        ...this.state.availableByRoof,
-        [this.state.selectedRoofId]: this.availableCheckbox.checked,
-      };
-      const roofs = buildRoofAssumptions(
-        this.state.sharesByRoof,
-        this.state.availableByRoof,
-      );
-      const reconciled = reconcileAssignmentWithAvailability(
-        roofs,
-        this.state.userAssignment,
-      );
-      if (reconciled && !isSameLayout(reconciled, this.state.userAssignment)) {
-        this.state.undoStack = [...this.state.undoStack, this.state.userAssignment];
-        this.state.userAssignment = reconciled;
-      }
-      this.state.armedMove = null;
-      this.state.affectedDeltas = null;
-      this.updateUI();
-    });
-  }
-
-  private setRainfallPreset(mm: number): void {
-    this.stopStormPlayback();
-    this.state.rainfallMm = mm;
-    this.state.playbackTargetMm = mm;
-    this.state.affectedDeltas = null;
-    this.updateUI();
-  }
-
-  private stopAnimations(): void {
-    if (this.animRafId !== null) {
-      cancelAnimationFrame(this.animRafId);
-      this.animRafId = null;
-    }
-    this.state.tankMoveTransition = null;
-    this.state.colorBlendProgress = 1;
-  }
-
-  private stopStormPlayback(): void {
-    if (this.stormRafId !== null) {
-      cancelAnimationFrame(this.stormRafId);
-      this.stormRafId = null;
-    }
-    this.state.isPlayingStorm = false;
-  }
-
-  private toggleStormPlayback(): void {
-    if (this.state.isPlayingStorm) {
-      this.stopStormPlayback();
-      this.updateUI();
-      return;
-    }
-
-    const target =
-      this.state.rainfallMm > 0 ? this.state.rainfallMm : this.state.playbackTargetMm || 10;
-    this.state.playbackTargetMm = target;
-    this.state.isPlayingStorm = true;
-    this.state.rainfallMm = 0;
-    this.state.affectedDeltas = null;
-    this.updateUI();
-
-    const start = performance.now();
-    const tick = (now: number) => {
-      const p = Math.min(1, (now - start) / STORM_PLAY_MS);
-      this.state.rainfallMm = target * p;
-      this.updateUI();
-
-      if (p < 1) {
-        this.stormRafId = requestAnimationFrame(tick);
-      } else {
-        this.stormRafId = null;
-        this.state.isPlayingStorm = false;
-        this.state.rainfallMm = target;
-        this.updateUI();
-      }
-    };
-    this.stormRafId = requestAnimationFrame(tick);
-  }
-
-  private commitUserTransfer(
+  private commitUserTankMove(
     role: TankRole,
     targetRoofId: RoofId,
-    animateTankGlide = true,
+    animateGlide: boolean,
   ): void {
-    const prevAssignment = this.state.userAssignment;
-    const nextAssignment = transferTankGroup(prevAssignment, role, targetRoofId);
+    const prev = this.state.userAssignment;
+    const next = transferTankGroup(prev, role, targetRoofId);
     this.state.armedMove = null;
-    if (isSameLayout(prevAssignment, nextAssignment)) {
+    if (isSameLayout(prev, next)) {
       this.updateUI();
       return;
     }
-
-    this.applyAssignmentChange(nextAssignment, animateTankGlide);
-  }
-
-  private applyBestPlacement(): void {
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
-    const baseline = selectBiggestRoofsBaseline(roofs);
-    const best = solveOptimalLayout(
-      roofs,
-      this.state.rainfallMm,
-      {
-        runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-        tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
-      },
-      baseline ?? undefined,
-    );
-    if (!best) return;
-
-    this.state.armedMove = null;
-    if (isSameLayout(this.state.userAssignment, best.assignment)) {
+    this.state.undoStack = [...this.state.undoStack.slice(-19), prev];
+    this.state.userAssignment = next;
+    if (animateGlide) {
+      this.animateTankMove(prev, next);
+    } else {
       this.updateUI();
-      return;
     }
-
-    this.applyAssignmentChange(best.assignment, true);
   }
 
-  private undoLastPlacement(): void {
-    if (this.state.undoStack.length === 0) return;
-    const prev = this.state.undoStack[this.state.undoStack.length - 1];
-    this.state.undoStack = this.state.undoStack.slice(0, -1);
-
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
-    const safeTarget = reconcileAssignmentWithAvailability(roofs, prev);
-    if (!safeTarget) {
-      this.updateUI();
-      return;
-    }
-
-    this.state.armedMove = null;
-    this.applyAssignmentChange(safeTarget, true, false);
-  }
-
-  private applyAssignmentChange(
-    nextAssignment: TankAssignment,
-    animateTankGlide: boolean,
-    pushUndo = true,
-  ): void {
-    this.stopAnimations();
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
-    const params = {
-      runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-      tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
-    };
-
-    const prevAssignment = this.state.userAssignment;
-    const prevEval = evaluateLayout(roofs, prevAssignment, this.state.rainfallMm, params);
-    const nextEval = evaluateLayout(roofs, nextAssignment, this.state.rainfallMm, params);
-    const deltas = computeLayoutDeltas(prevEval, nextEval);
-
-    if (pushUndo) {
-      this.state.undoStack = [...this.state.undoStack.slice(-19), prevAssignment];
-    }
-
-    this.state.userAssignment = nextAssignment;
-    this.state.previousLayout = prevEval;
-    this.state.colorBlendProgress = 0;
-    this.state.affectedDeltas = deltas.byRoof;
-    this.state.tankMoveTransition = animateTankGlide
-      ? { from: prevAssignment, to: nextAssignment, progress: 0 }
-      : null;
-
+  private animateTankMove(from: TankAssignment, to: TankAssignment): void {
+    if (this.moveRafId !== null) cancelAnimationFrame(this.moveRafId);
+    this.state.tankMoveTransition = { from, to, progress: 0 };
     this.updateUI();
-
     const start = performance.now();
     const tick = (now: number) => {
-      const p = Math.min(1, (now - start) / MOVE_ANIM_MS);
-      this.state.colorBlendProgress = p;
-      if (animateTankGlide) {
-        this.state.tankMoveTransition = {
-          from: prevAssignment,
-          to: nextAssignment,
-          progress: p,
-        };
-      }
-      this.renderMap();
-
+      const p = Math.min(1, (now - start) / 450);
+      this.state.tankMoveTransition = { from, to, progress: p };
+      this.renderMaps();
       if (p < 1) {
-        this.animRafId = requestAnimationFrame(tick);
+        this.moveRafId = requestAnimationFrame(tick);
       } else {
-        this.animRafId = null;
+        this.moveRafId = null;
         this.state.tankMoveTransition = null;
-        this.state.previousLayout = null;
-        this.state.colorBlendProgress = 1;
-        this.renderMap();
+        this.updateUI();
       }
     };
-    this.animRafId = requestAnimationFrame(tick);
+    this.moveRafId = requestAnimationFrame(tick);
   }
 
-  private resetAll(): void {
-    this.stopAnimations();
-    this.stopStormPlayback();
-    this.state = {
-      rainfallMm: SCENARIO_DEFAULTS.rainfallMm,
-      playbackTargetMm: SCENARIO_DEFAULTS.rainfallMm,
-      userAssignment: { ...BASELINE_LAYOUT },
-      undoStack: [],
-      sharesByRoof: createInitialShares(),
-      availableByRoof: createInitialAvailability(),
-      selectedRoofId: null,
-      hoveredRoofId: null,
-      hoveredTankRole: null,
-      dragState: null,
-      armedMove: null,
-      tankMoveTransition: null,
-      previousLayout: null,
-      colorBlendProgress: 1,
-      affectedDeltas: null,
-      isPlayingStorm: false,
-    };
+  private stopReplayTimer(): void {
+    if (this.replayTimerId !== null) {
+      window.clearTimeout(this.replayTimerId);
+      this.replayTimerId = null;
+    }
+    this.state.isPlayingReplay = false;
+  }
+
+  private toggleReplayPlay(): void {
+    if (this.state.isPlayingReplay) {
+      this.stopReplayTimer();
+      this.updateUI();
+      return;
+    }
+    const ds = RAINFALL_DATASETS[this.state.replayDatasetId];
+    if (this.state.replayStepIndex >= ds.steps.length - 1) {
+      this.state.replayStepIndex = 0;
+    }
+    this.state.pausedBeforeStorm2 = false;
+    this.state.isPlayingReplay = true;
     this.updateUI();
+    this.scheduleNextReplayTick();
+  }
+
+  private scheduleNextReplayTick(): void {
+    if (!this.state.isPlayingReplay) return;
+    const ds = RAINFALL_DATASETS[this.state.replayDatasetId];
+    this.replayTimerId = window.setTimeout(() => {
+      const nextIdx = this.state.replayStepIndex + 1;
+      if (nextIdx >= ds.steps.length) {
+        this.state.isPlayingReplay = false;
+        this.updateUI();
+        return;
+      }
+      this.state.replayStepIndex = nextIdx;
+      const step = ds.steps[nextIdx];
+      // Pause right after the dry gap (before Storm 2) so free tank space is clearly visible
+      if (step.phase === 'dry' && nextIdx + 1 < ds.steps.length && ds.steps[nextIdx + 1].phase === 'storm2') {
+        this.state.isPlayingReplay = false;
+        this.state.pausedBeforeStorm2 = true;
+        this.updateUI();
+        return;
+      }
+      this.updateUI();
+      this.scheduleNextReplayTick();
+    }, 1150);
+  }
+
+  private getCurrentActivePlans(): {
+    leftLabel: string;
+    rightLabel: string;
+    leftPlan: RetrofitPlan;
+    rightPlan: RetrofitPlan;
+    datasetId: RainfallPeriodId;
+  } {
+    if (this.state.step === 'trace') {
+      return {
+        leftLabel: 'Existing Block (No retrofit)',
+        rightLabel: 'Existing Block',
+        leftPlan: { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false },
+        rightPlan: { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false },
+        datasetId: 'two_storm_teaching',
+      };
+    }
+
+    if (this.state.planMode === 'teaching_3tank') {
+      const userAssign = this.reconcileUserAssignment() ?? BASELINE_LAYOUT;
+      return {
+        leftLabel: 'Reference (C×2 + D×1)',
+        rightLabel: `Your 3-Tank Plan (${userAssign.primary}×2 + ${userAssign.secondary}×1)`,
+        leftPlan: tankAssignmentToPlan({ primary: 'C', secondary: 'D' }),
+        rightPlan: tankAssignmentToPlan(userAssign),
+        datasetId: this.state.step === 'replay' ? this.state.replayDatasetId : 'two_storm_teaching',
+      };
+    }
+
+    return {
+      leftLabel: 'Baseline (No retrofit)',
+      rightLabel: `Your Retrofit (${formatPlanLabel(this.state.mixedPlan)})`,
+      leftPlan: { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false },
+      rightPlan: this.state.mixedPlan,
+      datasetId: this.state.step === 'replay' ? this.state.replayDatasetId : 'planning_oct',
+    };
   }
 
   private updateUI(): void {
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
-    const params = {
-      runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-      tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
-    };
-
-    const baselineAssignment = selectBiggestRoofsBaseline(roofs);
-    const bestEval = solveOptimalLayout(
-      roofs,
-      this.state.rainfallMm,
-      params,
-      baselineAssignment ?? undefined,
-    );
-    const activeUserAssignment = reconcileAssignmentWithAvailability(
-      roofs,
-      this.state.userAssignment,
-    );
-    const hasValidPlan = activeUserAssignment !== null && bestEval !== null;
-
-    if (activeUserAssignment && !isSameLayout(activeUserAssignment, this.state.userAssignment)) {
-      this.state.userAssignment = activeUserAssignment;
+    for (const s of ['trace', 'build', 'replay'] as const) {
+      this.stepBtns[s].classList.toggle('step-btn--active', this.state.step === s);
+      this.stepBtns[s].setAttribute('aria-pressed', String(this.state.step === s));
     }
 
-    const userEval = evaluateLayout(
-      roofs,
-      activeUserAssignment,
-      this.state.rainfallMm,
-      params,
-    );
+    const isDual = this.state.step === 'build' || this.state.step === 'replay';
+    this.mapsRowEl.classList.toggle('maps-row--dual', isDual);
+    this.rightCardEl.hidden = !isDual;
 
-    // Scores
-    if (!hasValidPlan || !bestEval) {
-      this.yourValEl.textContent = '—';
-      this.yourLayoutEl.textContent = 'Need ≥2 sites';
-      this.yourSubEl.textContent = 'Re-enable a roof';
-
-      this.bestValEl.textContent = '—';
-      this.bestLayoutEl.textContent = 'Need ≥2 sites';
-      this.bestSubEl.textContent = '0 available plans';
-    } else {
-      this.yourValEl.textContent = `${userEval.totalCapturedM3.toFixed(1)} m³`;
-      this.yourLayoutEl.textContent = formatLayoutLabel(userEval.assignment);
-      this.yourSubEl.textContent =
-        userEval.unusedCapacityM3 <= 0.05
-          ? 'All 3 tanks full'
-          : `${userEval.unusedCapacityM3.toFixed(1)} m³ unused`;
-
-      this.bestValEl.textContent = `${bestEval.totalCapturedM3.toFixed(1)} m³`;
-      this.bestLayoutEl.textContent = formatLayoutLabel(bestEval.assignment);
-      const gap = bestEval.totalCapturedM3 - userEval.totalCapturedM3;
-      this.bestSubEl.textContent =
-        Math.abs(gap) <= 0.05
-          ? isSameLayout(userEval.assignment, bestEval.assignment)
-            ? 'Your plan matches best'
-            : 'Same capture (tie)'
-          : `+${gap.toFixed(1)} m³ over yours`;
-    }
-
-    // Buttons
-    this.findBestBtn.disabled =
-      !hasValidPlan || (bestEval !== null && isSameLayout(userEval.assignment, bestEval.assignment));
-    this.undoBtn.disabled = this.state.undoStack.length === 0;
-
-    // Status banner (armed move or insufficient sites)
-    if (!hasValidPlan) {
-      this.statusBannerEl.hidden = false;
-      this.statusBannerEl.className = 'status-banner status-banner--warn';
-      this.statusBannerEl.innerHTML = `<span>A three-tank plan needs at least two available roofs. Click an excluded roof to re-enable it.</span>`;
-    } else if (this.state.armedMove) {
-      const qty = this.state.armedMove.role === 'primary' ? '2×40 m³' : '1×40 m³';
-      this.statusBannerEl.hidden = false;
-      this.statusBannerEl.className = 'status-banner';
-      this.statusBannerEl.innerHTML = `
-        <span>Moving ${qty} group from Roof ${this.state.armedMove.sourceRoofId} — click any highlighted roof (or press A–D)</span>
-        <button type="button" id="btn-cancel-move">Cancel</button>
-      `;
-      this.statusBannerEl
-        .querySelector('#btn-cancel-move')
-        ?.addEventListener('click', () => {
-          this.state.armedMove = null;
-          this.updateUI();
-        });
-    } else {
-      this.statusBannerEl.hidden = true;
-    }
-
-    // Scrubber & Legend
-    this.playStormBtn.textContent = this.state.isPlayingStorm ? 'Pause' : 'Play storm';
-    this.rainSlider.value = String(this.state.rainfallMm);
-    this.rainReadoutEl.textContent = `${this.state.rainfallMm.toFixed(1).replace(/\.0$/, '')} mm`;
-    this.preset10Btn.classList.toggle('btn--preset-active', Math.abs(this.state.rainfallMm - 10) < 0.05);
-    this.preset30Btn.classList.toggle('btn--preset-active', Math.abs(this.state.rainfallMm - 30) < 0.05);
-
-    const maxRoofRunoffM3 = Math.max(
-      1,
-      ...Object.values(userEval.roofs).map((r) => r.runoffM3),
-    );
-    this.legendCardEl.innerHTML = `
-      <div class="legend-swatch-row">
-        <span><span class="swatch" style="background:#1d4ed8"></span>Captured</span>
-        <span><span class="swatch" style="background:#d97706"></span>Overflow / uncaptured</span>
-      </div>
-      <div class="legend-ramp-wrap">
-        <span class="legend-ramp" aria-hidden="true"></span>
-        <div class="legend-ticks">
-          <span>0 m³ uncap.</span>
-          <span>${maxRoofRunoffM3.toFixed(0)} m³</span>
-        </div>
-      </div>
-    `;
-
-    this.updateRoofPanel(roofs, userEval, hasValidPlan);
-    this.renderMap(userEval, maxRoofRunoffM3, hasValidPlan);
+    this.renderToolbar();
+    this.renderCardHeaders();
+    this.renderInspectorDrawer();
+    this.renderBottomStrip();
+    this.renderMaps();
   }
 
-  private updateRoofPanel(
-    roofs: readonly RoofAssumption[],
-    userEval: LayoutEvaluation,
-    hasValidPlan: boolean,
-  ): void {
-    const roofId = this.state.selectedRoofId;
-    if (!roofId) {
-      this.roofPanelEl.hidden = true;
+  private renderToolbar(): void {
+    if (this.state.step === 'trace') {
+      const singleStepDataset = {
+        ...RAINFALL_DATASETS.two_storm_teaching,
+        steps: [
+          {
+            index: 0,
+            label: `Single ${this.state.traceRainfallMm} mm storm`,
+            phase: 'storm1' as const,
+            rainfallMm: this.state.traceRainfallMm,
+            dryDays: 0,
+          },
+        ],
+      };
+      const sim = simulateNetwork(
+        this.state.sites,
+        { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false },
+        singleStepDataset,
+        false,
+      );
+      const stepRes = sim.steps[0];
+      const isSouth = this.state.selectedOutletId === 'CB-61879';
+      const upstreamArea = isSouth ? 47627 : 65764;
+      const upstreamDesc = isSouth ? 'Roofs B, C, D + Paved Lot P1' : 'Roofs A, B, C, D + Paved Lot P1';
+      const vol = isSouth ? stepRes.southBasinVolumeM3 : stepRes.northOutletVolumeM3;
+
+      this.toolbarEl.innerHTML = `
+        <div class="toolbar-group">
+          <button type="button" id="tb-cb" class="btn ${isSouth ? 'btn--active' : ''}">CB-61879 (206.3 m)</button>
+          <button type="button" id="tb-one" class="btn ${!isSouth ? 'btn--active' : ''}">Outlet O-NE (202.1 m)</button>
+          <span class="pill-stat">Upstream: <strong>${upstreamArea.toLocaleString()} m²</strong> (${upstreamDesc})</span>
+          <span class="pill-stat">Reaching point: <strong>${vol.toFixed(1)} m³</strong></span>
+        </div>
+        <div class="toolbar-group">
+          <label class="control-inline">Storm
+            <input id="tb-trace-rain" type="range" min="0" max="40" step="1" value="${this.state.traceRainfallMm}" />
+            <span>${this.state.traceRainfallMm} mm</span>
+          </label>
+          <button type="button" id="tb-go-build" class="btn btn--primary">Compare retrofit plans →</button>
+        </div>
+      `;
+
+      this.toolbarEl.querySelector('#tb-cb')?.addEventListener('click', () => {
+        this.state.selectedOutletId = 'CB-61879';
+        this.state.selection = { kind: 'outlet', outletId: 'CB-61879' };
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-one')?.addEventListener('click', () => {
+        this.state.selectedOutletId = 'OUTLET-NE';
+        this.state.selection = { kind: 'outlet', outletId: 'OUTLET-NE' };
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-trace-rain')?.addEventListener('input', (e) => {
+        this.state.traceRainfallMm = Number((e.target as HTMLInputElement).value);
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-go-build')?.addEventListener('click', () => {
+        this.state.step = 'build';
+        this.state.selection = null;
+        this.updateUI();
+      });
       return;
     }
 
-    this.roofPanelEl.hidden = false;
-    const config = SCENARIO_ROOFS.find((r) => r.id === roofId)!;
-    const roofEval: RoofEvaluation = userEval.roofs[roofId];
-    const isAvailable = this.state.availableByRoof[roofId];
-    const sharePct = Math.round(this.state.sharesByRoof[roofId] * 100);
+    if (this.state.step === 'build') {
+      const isTeach = this.state.planMode === 'teaching_3tank';
+      if (isTeach) {
+        const thresh = findRoofBReuseThreshold(this.state.sites, RAINFALL_DATASETS.two_storm_teaching);
+        this.toolbarEl.innerHTML = `
+          <div class="toolbar-group">
+            <button type="button" id="pm-teach" class="btn btn--active">3-Tank Two-Storm (124 vs 144 m³)</button>
+            <button type="button" id="pm-mixed" class="btn">Mixed Retrofit under Budget</button>
+            <span class="pill-stat">Drag tanks on right map · Threshold: Roof B reuse <strong>&gt; ${thresh.dWinMaxDailyM3.toFixed(1)} m³/day</strong></span>
+          </div>
+          <div class="toolbar-group">
+            <label class="control-inline">Roof B reuse
+              <input id="tb-b-reuse" type="range" min="0" max="10" step="0.5" value="${this.state.sites.B.dailyReuseM3}" />
+              <span>${this.state.sites.B.dailyReuseM3.toFixed(1)} m³/day</span>
+            </label>
+            <button type="button" id="tb-best-teach" class="btn btn--primary">Pick best (C×2 + B×1)</button>
+            <button type="button" id="tb-undo" class="btn" ${this.state.undoStack.length === 0 ? 'disabled' : ''}>Undo</button>
+            <button type="button" id="tb-reset" class="btn">Reset</button>
+          </div>
+        `;
 
-    this.panelTitleEl.textContent = `Roof ${roofId}`;
-    this.panelMetaEl.textContent = `ID ${config.objectId} · ${config.areaM2.toLocaleString()} m² · ~${config.schematicHeightM.toFixed(1)} m schematic`;
-
-    this.shareSlider.value = String(sharePct);
-    this.sharePctEl.textContent = `${sharePct}%`;
-    this.availableCheckbox.checked = isAvailable;
-
-    // Move button inside panel for keyboard accessibility
-    if (hasValidPlan && roofEval.tankCount > 0) {
-      this.panelMoveBtn.hidden = false;
-      this.panelMoveBtn.textContent =
-        roofEval.tankCount === 2
-          ? `Move 2×40 m³ group from ${roofId}…`
-          : `Move 1×40 m³ group from ${roofId}…`;
-    } else {
-      this.panelMoveBtn.hidden = true;
-    }
-
-    if (!isAvailable && hasValidPlan) {
-      const lossInfo = computeExclusionLoss(roofs, roofId, this.state.rainfallMm, {
-        runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-        tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
-      });
-      if (lossInfo && lossInfo.lossM3 > 0.05) {
-        this.exclusionBadgeEl.hidden = false;
-        this.exclusionBadgeEl.textContent = `${lossInfo.lossM3.toFixed(1)} m³ less best capture than with ${roofId} available`;
-      } else {
-        this.exclusionBadgeEl.hidden = false;
-        this.exclusionBadgeEl.textContent = `Excluded from installation`;
+        this.toolbarEl.querySelector('#pm-mixed')?.addEventListener('click', () => {
+          this.state.planMode = 'mixed_budget';
+          this.state.armedMove = null;
+          this.updateUI();
+        });
+        this.toolbarEl.querySelector('#tb-b-reuse')?.addEventListener('input', (e) => {
+          this.state.sites = {
+            ...this.state.sites,
+            B: { ...this.state.sites.B, dailyReuseM3: Number((e.target as HTMLInputElement).value) },
+          };
+          this.updateUI();
+        });
+        this.toolbarEl.querySelector('#tb-best-teach')?.addEventListener('click', () => {
+          const prev = this.state.userAssignment;
+          const simCD = simulateNetwork(this.state.sites, tankAssignmentToPlan({ primary: 'C', secondary: 'D' }), RAINFALL_DATASETS.two_storm_teaching, false);
+          const simCB = simulateNetwork(this.state.sites, tankAssignmentToPlan({ primary: 'C', secondary: 'B' }), RAINFALL_DATASETS.two_storm_teaching, false);
+          const best = simCB.totalCapturedOnceM3 > simCD.totalCapturedOnceM3 + 1e-4 ? { primary: 'C' as RoofId, secondary: 'B' as RoofId } : { primary: 'C' as RoofId, secondary: 'D' as RoofId };
+          if (!isSameLayout(prev, best)) {
+            this.state.undoStack = [...this.state.undoStack, prev];
+            this.state.userAssignment = best;
+            this.animateTankMove(prev, best);
+          }
+        });
+        this.toolbarEl.querySelector('#tb-undo')?.addEventListener('click', () => {
+          if (this.state.undoStack.length === 0) return;
+          const prev = this.state.undoStack[this.state.undoStack.length - 1];
+          this.state.undoStack = this.state.undoStack.slice(0, -1);
+          const cur = this.state.userAssignment;
+          this.state.userAssignment = prev;
+          this.animateTankMove(cur, prev);
+        });
+        this.toolbarEl.querySelector('#tb-reset')?.addEventListener('click', () => {
+          this.state.sites = createDefaultSiteConfigs();
+          this.state.userAssignment = { ...BASELINE_LAYOUT };
+          this.state.undoStack = [];
+          this.updateUI();
+        });
+        return;
       }
-    } else {
-      this.exclusionBadgeEl.hidden = true;
+
+      // Mixed Retrofit under Budget
+      const opt = optimizeMixedRetrofit(
+        this.state.sites,
+        RAINFALL_DATASETS.planning_oct,
+        this.state.budgetUsd,
+        this.state.gardenAvailable,
+      );
+      const curSim = simulateNetwork(this.state.sites, this.state.mixedPlan, RAINFALL_DATASETS.planning_oct, this.state.gardenAvailable);
+      const budgetLeft = this.state.budgetUsd - curSim.upfrontEstimateUsd;
+
+      const recControls = opt.sameWinner
+        ? `<button type="button" id="tb-apply-outlet" class="btn btn--primary">Apply best (${formatPlanLabel(opt.leastOutlet.plan)} · $${(opt.leastOutlet.upfrontEstimateUsd / 1000).toFixed(0)}k)</button>`
+        : `<button type="button" id="tb-apply-outlet" class="btn btn--primary">Least to outlet ($${(opt.leastOutlet.upfrontEstimateUsd / 1000).toFixed(0)}k)</button>
+           <button type="button" id="tb-apply-reuse" class="btn">Most reused ($${(opt.mostReused.upfrontEstimateUsd / 1000).toFixed(0)}k)</button>`;
+
+      this.toolbarEl.innerHTML = `
+        <div class="toolbar-group">
+          <button type="button" id="pm-teach" class="btn">3-Tank Two-Storm</button>
+          <button type="button" id="pm-mixed" class="btn btn--active">Mixed Retrofit under Budget</button>
+          <label class="control-inline">Budget
+            <input id="tb-budget" type="range" min="50000" max="220000" step="10000" value="${this.state.budgetUsd}" />
+            <span>$${(this.state.budgetUsd / 1000).toFixed(0)}k</span>
+          </label>
+          <span class="pill-stat ${budgetLeft < 0 ? 'pill-stat--warn' : ''}">
+            Est. upfront: <strong>$${(curSim.upfrontEstimateUsd / 1000).toFixed(0)}k</strong> · Left: <strong>$${(budgetLeft / 1000).toFixed(0)}k</strong> · O&amp;M ~$${curSim.annualOmEstimateUsd.toLocaleString()}/yr
+          </span>
+        </div>
+        <div class="toolbar-group">
+          <button type="button" id="tb-toggle-garden" class="btn ${this.state.mixedPlan.installRainGarden ? 'btn--garden' : ''}">
+            ${this.state.mixedPlan.installRainGarden ? '✓ Rain Garden G1 ($32k)' : '+ Add Rain Garden G1 ($32k)'}
+          </button>
+          ${recControls}
+        </div>
+      `;
+
+      this.toolbarEl.querySelector('#pm-teach')?.addEventListener('click', () => {
+        this.state.planMode = 'teaching_3tank';
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-budget')?.addEventListener('input', (e) => {
+        this.state.budgetUsd = Number((e.target as HTMLInputElement).value);
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-toggle-garden')?.addEventListener('click', () => {
+        this.state.mixedPlan = {
+          ...this.state.mixedPlan,
+          installRainGarden: !this.state.mixedPlan.installRainGarden,
+        };
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-apply-outlet')?.addEventListener('click', () => {
+        this.state.mixedPlan = opt.leastOutlet.plan;
+        this.updateUI();
+      });
+      this.toolbarEl.querySelector('#tb-apply-reuse')?.addEventListener('click', () => {
+        this.state.mixedPlan = opt.mostReused.plan;
+        this.updateUI();
+      });
+      return;
     }
 
-    // Proportional flow diagram
-    const total = roofEval.runoffM3;
-    const capPct = total > 0 ? (roofEval.capturedM3 / total) * 100 : 0;
-    const bypPct = total > 0 ? (roofEval.bypassM3 / total) * 100 : 0;
-    const ovfPct = total > 0 ? (roofEval.overflowM3 / total) * 100 : 0;
+    // Step 3: Replay storms + Blind Storm Challenge
+    const ds = RAINFALL_DATASETS[this.state.replayDatasetId];
+    const pauseNote = this.state.pausedBeforeStorm2
+      ? `<span class="pill-stat pill-stat--warn">Paused before Storm 2 — inspect free tank capacity</span>`
+      : '';
 
-    this.flowDiagramEl.innerHTML = `
-      <div class="flow-header">
-        <span>Your plan · ${roofEval.tankCount} ${roofEval.tankCount === 1 ? 'tank' : 'tanks'}</span>
-        <strong>${total.toFixed(2)} m³ runoff</strong>
+    this.toolbarEl.innerHTML = `
+      <div class="toolbar-group">
+        <label class="control-inline">Rainfall period
+          <select id="tb-period">
+            <option value="two_storm_teaching" ${this.state.replayDatasetId === 'two_storm_teaching' ? 'selected' : ''}>Two-Storm Teaching (124 vs 144 m³)</option>
+            <option value="planning_oct" ${this.state.replayDatasetId === 'planning_oct' ? 'selected' : ''}>Planning Period (Oct 14–18, 2024)</option>
+            <option value="blind_nov" ${this.state.replayDatasetId === 'blind_nov' ? 'selected' : ''}>Blind Validation (Nov 2–6, 2024 · unseen)</option>
+            <option value="stress_tight_low_reuse" ${this.state.replayDatasetId === 'stress_tight_low_reuse' ? 'selected' : ''}>Stress: Tight Storms (Low Reuse)</option>
+            <option value="stress_long_gap_reuse" ${this.state.replayDatasetId === 'stress_long_gap_reuse' ? 'selected' : ''}>Stress: 6-Day Gap (High Reuse)</option>
+          </select>
+        </label>
+        <span class="pill-stat">${ds.dateRange} · ${ds.samplingInterval} · ${ds.missingValues} missing</span>
+        ${pauseNote}
       </div>
-      <div class="flow-bar">
-        <div class="flow-seg-captured" style="width:${capPct.toFixed(2)}%"></div>
-        <div class="flow-seg-bypass" style="width:${bypPct.toFixed(2)}%"></div>
-        <div class="flow-seg-overflow" style="width:${ovfPct.toFixed(2)}%"></div>
-      </div>
-      <div class="flow-legend">
-        <span><span class="swatch" style="background:var(--blue)"></span>Captured <strong>${roofEval.capturedM3.toFixed(2)} m³</strong></span>
-        <span><span class="swatch" style="background:var(--amber)"></span>Bypass <strong>${roofEval.bypassM3.toFixed(2)} m³</strong></span>
-        <span><span class="swatch" style="background:var(--amber-dark)"></span>Overflow <strong>${roofEval.overflowM3.toFixed(2)} m³</strong></span>
+      <div class="toolbar-group">
+        <button type="button" id="tb-play" class="btn btn--primary">${this.state.isPlayingReplay ? 'Pause' : this.state.pausedBeforeStorm2 ? 'Continue Storm 2' : 'Play storms'}</button>
+        <button type="button" id="tb-reset-replay" class="btn">Reset timeline</button>
       </div>
     `;
 
-    const threshold = analyzeShareThreshold(roofs, roofId, this.state.rainfallMm, {
-      runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-      tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
+    this.toolbarEl.querySelector('#tb-period')?.addEventListener('change', (e) => {
+      this.stopReplayTimer();
+      this.state.replayDatasetId = (e.target as HTMLSelectElement).value as RainfallPeriodId;
+      this.state.replayStepIndex = 0;
+      this.state.pausedBeforeStorm2 = false;
+      this.updateUI();
     });
-    this.thresholdBoxEl.innerHTML = this.renderThresholdCopy(threshold);
+    this.toolbarEl.querySelector('#tb-play')?.addEventListener('click', () => this.toggleReplayPlay());
+    this.toolbarEl.querySelector('#tb-reset-replay')?.addEventListener('click', () => {
+      this.stopReplayTimer();
+      this.state.replayStepIndex = 0;
+      this.state.pausedBeforeStorm2 = false;
+      this.updateUI();
+    });
   }
 
-  private renderThresholdCopy(insight: ThresholdInsight): string {
-    if (insight.kind === 'insufficient_sites') {
-      return `Mark at least two roofs available for installation to evaluate placement switches.`;
+  private renderCardHeaders(): void {
+    const active = this.getCurrentActivePlans();
+    const ds =
+      this.state.step === 'trace'
+        ? {
+            ...RAINFALL_DATASETS.two_storm_teaching,
+            steps: [
+              {
+                index: 0,
+                label: `${this.state.traceRainfallMm} mm storm`,
+                phase: 'storm1' as const,
+                rainfallMm: this.state.traceRainfallMm,
+                dryDays: 0,
+              },
+            ],
+          }
+        : RAINFALL_DATASETS[active.datasetId];
+
+    const stepIdx =
+      this.state.step === 'replay'
+        ? Math.min(this.state.replayStepIndex, ds.steps.length - 1)
+        : ds.steps.length - 1;
+
+    const leftSim = simulateNetwork(this.state.sites, active.leftPlan, ds, this.state.gardenAvailable);
+    const leftStep = leftSim.steps[stepIdx];
+
+    if (this.state.step === 'trace') {
+      const selOutlet = this.state.selectedOutletId;
+      const outletVol =
+        selOutlet === 'CB-61879' ? leftStep.southBasinVolumeM3 : leftStep.northOutletVolumeM3;
+      this.leftHeadEl.innerHTML = `
+        <span class="map-card-title">Brampton Block Drainage Map · ${this.state.traceRainfallMm} mm storm</span>
+        <div class="map-card-metrics">
+          <span>Selected: <strong>${selOutlet}</strong></span>
+          <span class="metric-amber">Volume reaching ${selOutlet}: ${outletVol.toFixed(1)} m³</span>
+          <span>Click any drainage point, route, or roof</span>
+        </div>
+      `;
+      return;
     }
-    if (insight.kind === 'unavailable') {
-      return insight.lossIfExcludedM3 > 0.05
-        ? `Roof ${insight.roofId} is unavailable: <strong>${insight.lossIfExcludedM3.toFixed(1)} m³ less</strong> best capture than with ${insight.roofId} available.`
-        : `Roof ${insight.roofId} is unavailable. No capture loss at this storm depth.`;
+
+    const rightSim = simulateNetwork(this.state.sites, active.rightPlan, ds, this.state.gardenAvailable);
+    const rightStep = rightSim.steps[stepIdx];
+
+    if (this.state.planMode === 'teaching_3tank' && this.state.step === 'build') {
+      this.leftHeadEl.innerHTML = `
+        <span class="map-card-title">${active.leftLabel}</span>
+        <div class="map-card-metrics">
+          <span>S1: <strong>${leftSim.storm1CaptureM3.toFixed(1)}</strong></span>
+          <span>Gap reused: <strong>${leftSim.dryGapReusedM3.toFixed(1)}</strong></span>
+          <span>S2: <strong>${leftSim.storm2CaptureM3.toFixed(1)}</strong></span>
+          <span class="metric-blue">Total: ${leftSim.totalCapturedOnceM3.toFixed(1)} m³</span>
+        </div>
+      `;
+      this.rightHeadEl.innerHTML = `
+        <span class="map-card-title">${active.rightLabel}</span>
+        <div class="map-card-metrics">
+          <span>S1: <strong>${rightSim.storm1CaptureM3.toFixed(1)}</strong></span>
+          <span>Gap reused: <strong>${rightSim.dryGapReusedM3.toFixed(1)}</strong></span>
+          <span>S2: <strong>${rightSim.storm2CaptureM3.toFixed(1)}</strong></span>
+          <span class="metric-blue">Total: ${rightSim.totalCapturedOnceM3.toFixed(1)} m³</span>
+        </div>
+      `;
+      return;
     }
-    if (insight.kind === 'no_switch') {
-      return `No solver switch across 0–100% share at this rainfall (stays <strong>${formatLayoutLabel(insight.currentAssignment)}</strong>).`;
-    }
-    if (insight.belowTankCount === 1 && insight.aboveTankCount === 2) {
-      return `<strong>Near this switch:</strong> the second tank goes to ${insight.secondTankTargetBelow} at ${insight.belowMaxPct}% and to ${insight.roofId} at ${insight.aboveMinPct}%.`;
-    }
-    return `<strong>Near this switch:</strong> ${formatLayoutLabel(insight.belowAssignment)} applies at ${insight.belowMaxPct}% and ${formatLayoutLabel(insight.aboveAssignment)} at ${insight.aboveMinPct}%.`;
+
+    this.leftHeadEl.innerHTML = `
+      <span class="map-card-title">${active.leftLabel}</span>
+      <div class="map-card-metrics">
+        <span class="metric-blue">Captured: ${leftStep.cumulativeCapturedOnceM3.toFixed(1)} m³</span>
+        <span>Reused: ${leftStep.cumulativeReusedM3.toFixed(1)} · Infil: ${leftStep.cumulativeInfiltratedM3.toFixed(1)}</span>
+        <span class="metric-amber">Outlet: ${leftStep.cumulativeOutletM3.toFixed(1)} m³</span>
+      </div>
+    `;
+    this.rightHeadEl.innerHTML = `
+      <span class="map-card-title">${active.rightLabel}</span>
+      <div class="map-card-metrics">
+        <span class="metric-blue">Captured: ${rightStep.cumulativeCapturedOnceM3.toFixed(1)} m³</span>
+        <span>Reused: ${rightStep.cumulativeReusedM3.toFixed(1)} · Infil: ${rightStep.cumulativeInfiltratedM3.toFixed(1)}</span>
+        <span class="metric-amber">Outlet: ${rightStep.cumulativeOutletM3.toFixed(1)} m³</span>
+      </div>
+    `;
   }
 
-  private renderMap(
-    preUserEval?: LayoutEvaluation,
-    preMaxRunoff?: number,
-    preHasValid?: boolean,
-  ): void {
-    const roofs = buildRoofAssumptions(
-      this.state.sharesByRoof,
-      this.state.availableByRoof,
-    );
-    const activeAssignment = reconcileAssignmentWithAvailability(
-      roofs,
-      this.state.userAssignment,
-    );
-    const hasValidPlan = preHasValid ?? activeAssignment !== null;
-    const userEval =
-      preUserEval ??
-      evaluateLayout(roofs, activeAssignment, this.state.rainfallMm, {
-        runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
-        tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
+  private renderInspectorDrawer(): void {
+    const sel = this.state.selection;
+    if (!sel) {
+      this.drawerEl.hidden = true;
+      return;
+    }
+
+    this.drawerEl.hidden = false;
+    const active = this.getCurrentActivePlans();
+    const ds =
+      this.state.step === 'trace'
+        ? {
+            ...RAINFALL_DATASETS.two_storm_teaching,
+            steps: [
+              {
+                index: 0,
+                label: `${this.state.traceRainfallMm} mm`,
+                phase: 'storm1' as const,
+                rainfallMm: this.state.traceRainfallMm,
+                dryDays: 0,
+              },
+            ],
+          }
+        : RAINFALL_DATASETS[active.datasetId];
+    const sim = simulateNetwork(this.state.sites, active.rightPlan, ds, this.state.gardenAvailable);
+    const stepIdx =
+      this.state.step === 'replay'
+        ? Math.min(this.state.replayStepIndex, ds.steps.length - 1)
+        : ds.steps.length - 1;
+    const stepSnap = sim.steps[stepIdx];
+
+    if (sel.kind === 'outlet') {
+      const isSouth = sel.outletId === 'CB-61879';
+      this.drawerEl.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h2 class="drawer-title">${isSouth ? 'Catch Basin CB-61879' : 'Modeled Outlet O-NE'}</h2>
+            <div class="drawer-sub">${isSouth ? 'Mapped Brampton asset · Elev. 206.31 m' : 'Modeled block outlet via CB-56838 · Elev. 202.05 m'}</div>
+          </div>
+          <button type="button" id="dr-close" class="close-btn">×</button>
+        </div>
+        <div class="drawer-section">
+          <div><strong>Upstream contributing area:</strong> ${isSouth ? '47,627 m² (Roofs B, C, D + P1)' : '65,764 m² (Entire block)'}</div>
+          <div><strong>Step runoff reaching point:</strong> ${(isSouth ? stepSnap.southBasinVolumeM3 : stepSnap.northOutletVolumeM3).toFixed(2)} m³</div>
+          <div><strong>Cumulative over period:</strong> ${(isSouth ? sim.totalSouthBasinM3 : sim.totalOutletM3).toFixed(2)} m³</div>
+          <div class="drawer-note">
+            <strong>Evidence note:</strong> Surface flow slopes northeast from ~209 m (B/C/D) to 206.3 m (CB-61879) and 202.1 m (CB-56838) based on Brampton 1m contours. Roof-to-pipe connections are assumed.
+          </div>
+        </div>
+      `;
+    } else if (sel.kind === 'route') {
+      const r = sel.route;
+      this.drawerEl.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h2 class="drawer-title">${r.fromLabel} → ${r.toLabel}</h2>
+            <div class="drawer-sub">${r.kind.replace('_', ' ')} route</div>
+          </div>
+          <button type="button" id="dr-close" class="close-btn">×</button>
+        </div>
+        <div class="drawer-section">
+          <div><strong>Volume in current step:</strong> ${r.volumeM3.toFixed(2)} m³</div>
+          <div><strong>Evidence class:</strong> ${r.evidenceType.replace('_', ' ')}</div>
+          <div class="drawer-note">${r.evidenceLabel}</div>
+        </div>
+      `;
+    } else if (sel.kind === 'paved') {
+      this.drawerEl.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h2 class="drawer-title">Paved Lot P1</h2>
+            <div class="drawer-sub">6,400 m² · C = 0.85 · Terrain-inferred flow</div>
+          </div>
+          <button type="button" id="dr-close" class="close-btn">×</button>
+        </div>
+        <div class="drawer-section">
+          <div><strong>Step runoff:</strong> ${stepSnap.pavedGeneratedM3.toFixed(2)} m³</div>
+          <div><strong>Routed to Garden G1:</strong> ${stepSnap.pavedToGardenM3.toFixed(2)} m³</div>
+          <div><strong>Bypass to CB-61879:</strong> ${stepSnap.pavedBypassM3.toFixed(2)} m³</div>
+        </div>
+      `;
+    } else if (sel.kind === 'garden') {
+      const g = stepSnap.garden;
+      this.drawerEl.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h2 class="drawer-title">Rain Garden Zone G1</h2>
+            <div class="drawer-sub">${RAIN_GARDEN_SPEC.footprintM2} m² · ${RAIN_GARDEN_SPEC.usableStorageM3} m³ storage</div>
+          </div>
+          <button type="button" id="dr-close" class="close-btn">×</button>
+        </div>
+        <div class="drawer-section">
+          <div><strong>Status:</strong> ${g.installed ? 'Installed' : 'Candidate site (not installed)'}</div>
+          <div><strong>Routed inflow (P1 + C/D overflow):</strong> ${g.routedInflowM3.toFixed(2)} m³</div>
+          <div><strong>Infiltrated (step):</strong> ${g.infiltratedNowM3.toFixed(2)} m³</div>
+          <div><strong>Stored / Overflow:</strong> ${g.endStoredM3.toFixed(2)} / ${g.overflowNowM3.toFixed(2)} m³</div>
+          <div class="drawer-note"><strong>Prototype estimate:</strong> $${RAIN_GARDEN_SPEC.upfrontEstimateUsd.toLocaleString()} upfront · $${RAIN_GARDEN_SPEC.annualOmEstimateUsd.toLocaleString()}/yr O&amp;M. ${RAIN_GARDEN_SPEC.costBasis}</div>
+          <button type="button" id="dr-toggle-garden" class="btn btn--garden">
+            ${this.state.mixedPlan.installRainGarden ? 'Remove Rain Garden G1' : 'Install Rain Garden G1 ($32k)'}
+          </button>
+        </div>
+      `;
+      this.drawerEl.querySelector('#dr-toggle-garden')?.addEventListener('click', () => {
+        this.state.mixedPlan = {
+          ...this.state.mixedPlan,
+          installRainGarden: !this.state.mixedPlan.installRainGarden,
+        };
+        this.updateUI();
       });
-    const maxRoofRunoffM3 =
-      preMaxRunoff ??
-      Math.max(1, ...Object.values(userEval.roofs).map((r) => r.runoffM3));
+    } else {
+      // Selected roof
+      const roofId = sel.roofId;
+      const site = this.state.sites[roofId];
+      const fp = this.geometry.footprints[roofId];
+      const snap = stepSnap.sites[roofId];
+      const gen = Math.max(0.001, snap.generatedM3);
+      const capW = (snap.capturedNowM3 / gen) * 100;
+      const bypW = (snap.bypassM3 / gen) * 100;
+      const ovfW = (snap.overflowNowM3 / gen) * 100;
 
-    this.mapCanvas.render({
-      layout: userEval,
-      previousLayout: this.state.previousLayout,
-      colorBlendProgress: this.state.colorBlendProgress,
-      maxRoofRunoffM3,
-      hasValidPlan,
-      selectedRoofId: this.state.selectedRoofId,
-      hoveredRoofId: this.state.hoveredRoofId,
-      hoveredTankRole: this.state.hoveredTankRole,
-      dragState: this.state.dragState,
-      armedMove: this.state.armedMove,
-      tankMoveTransition: this.state.tankMoveTransition,
-      affectedDeltas: this.state.affectedDeltas,
+      const ctrlOptions =
+        this.state.step !== 'trace' && this.state.planMode === 'mixed_budget'
+          ? `<div class="drawer-row">
+              <label for="dr-ctrl">Control</label>
+              <select id="dr-ctrl">
+                <option value="none" ${this.state.mixedPlan.controls[roofId] === 'none' ? 'selected' : ''}>None ($0)</option>
+                <option value="cistern_20" ${this.state.mixedPlan.controls[roofId] === 'cistern_20' ? 'selected' : ''}>20 m³ Cistern (~$28k)</option>
+                <option value="cistern_40" ${this.state.mixedPlan.controls[roofId] === 'cistern_40' ? 'selected' : ''}>40 m³ Cistern (~$46k)</option>
+                <option value="cistern_80" ${this.state.mixedPlan.controls[roofId] === 'cistern_80' ? 'selected' : ''}>2×40 m³ (~$84k)</option>
+              </select>
+            </div>`
+          : '';
+
+      this.drawerEl.innerHTML = `
+        <div class="drawer-head">
+          <div>
+            <h2 class="drawer-title">Roof ${roofId} · ${CONTROL_CATALOG[active.rightPlan.controls[roofId]].shortLabel}</h2>
+            <div class="drawer-sub">OBJECTID ${site.objectId} · ${site.areaM2.toLocaleString()} m² · ~${fp.schematicHeightM.toFixed(1)} m schematic</div>
+          </div>
+          <button type="button" id="dr-close" class="close-btn">×</button>
+        </div>
+
+        <div class="flow-box">
+          <div class="drawer-row">
+            <strong>Step flow</strong>
+            <span>${snap.generatedM3.toFixed(2)} m³ runoff</span>
+          </div>
+          <div class="flow-bar">
+            <div style="width:${capW.toFixed(1)}%;background:var(--blue)"></div>
+            <div style="width:${bypW.toFixed(1)}%;background:var(--amber)"></div>
+            <div style="width:${ovfW.toFixed(1)}%;background:var(--amber-dark)"></div>
+          </div>
+          <div class="flow-legend">
+            <span>Captured <strong>${snap.capturedNowM3.toFixed(2)} m³</strong></span>
+            <span>Bypass <strong>${snap.bypassM3.toFixed(2)} m³</strong></span>
+            <span>Overflow <strong>${snap.overflowNowM3.toFixed(2)} m³</strong></span>
+          </div>
+          <div class="flow-legend">
+            <span>Stored: <strong>${snap.endStoredM3.toFixed(1)} / ${snap.capacityM3} m³</strong></span>
+            <span>Free space: <strong>${snap.freeCapacityM3.toFixed(1)} m³</strong></span>
+            <span>Reused: <strong>${snap.reusedNowM3.toFixed(1)} m³</strong></span>
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          ${ctrlOptions}
+          <div class="drawer-row">
+            <label for="dr-share">Connectable share</label>
+            <input id="dr-share" type="range" min="0" max="100" step="1" value="${Math.round(site.connectableShare * 100)}" />
+            <span><strong>${Math.round(site.connectableShare * 100)}%</strong></span>
+          </div>
+          <div class="drawer-row">
+            <label for="dr-reuse">Non-potable reuse</label>
+            <input id="dr-reuse" type="range" min="0" max="10" step="0.5" value="${site.dailyReuseM3}" />
+            <span><strong>${site.dailyReuseM3.toFixed(1)} m³/d</strong></span>
+          </div>
+          <label class="drawer-row" style="justify-content:flex-start;cursor:pointer;">
+            <input id="dr-avail" type="checkbox" ${site.available ? 'checked' : ''} />
+            <span>Available for installation</span>
+          </label>
+          <div class="drawer-note ${!site.available ? 'drawer-note--warn' : ''}">
+            <strong>Site unknowns / verification:</strong> ${site.unknownsNote}
+          </div>
+        </div>
+      `;
+
+      this.drawerEl.querySelector('#dr-ctrl')?.addEventListener('change', (e) => {
+        const val = (e.target as HTMLSelectElement).value as ControlOptionId;
+        this.state.mixedPlan = {
+          ...this.state.mixedPlan,
+          controls: { ...this.state.mixedPlan.controls, [roofId]: val },
+        };
+        this.updateUI();
+      });
+      this.drawerEl.querySelector('#dr-share')?.addEventListener('input', (e) => {
+        this.state.sites = {
+          ...this.state.sites,
+          [roofId]: { ...site, connectableShare: Number((e.target as HTMLInputElement).value) / 100 },
+        };
+        this.updateUI();
+      });
+      this.drawerEl.querySelector('#dr-reuse')?.addEventListener('input', (e) => {
+        this.state.sites = {
+          ...this.state.sites,
+          [roofId]: { ...site, dailyReuseM3: Number((e.target as HTMLInputElement).value) },
+        };
+        this.updateUI();
+      });
+      this.drawerEl.querySelector('#dr-avail')?.addEventListener('change', (e) => {
+        this.state.sites = {
+          ...this.state.sites,
+          [roofId]: { ...site, available: (e.target as HTMLInputElement).checked },
+        };
+        this.updateUI();
+      });
+    }
+
+    this.drawerEl.querySelector('#dr-close')?.addEventListener('click', () => {
+      this.state.selection = null;
+      this.updateUI();
     });
+  }
+
+  private renderBottomStrip(): void {
+    if (this.state.step === 'trace') {
+      this.bottomStripEl.innerHTML = `
+        <span>Click <strong>CB-61879</strong> or <strong>Outlet O-NE</strong> to highlight upstream catchments, or click any route line to inspect its evidence and modeled volume.</span>
+        <span>Costs and demands shown in Step 2 are prototype estimates (TRCA/STEP pattern).</span>
+      `;
+      return;
+    }
+
+    if (this.state.step === 'build') {
+      if (this.state.planMode === 'teaching_3tank') {
+        const simCD = simulateNetwork(this.state.sites, tankAssignmentToPlan({ primary: 'C', secondary: 'D' }), RAINFALL_DATASETS.two_storm_teaching, false);
+        const simUser = simulateNetwork(this.state.sites, tankAssignmentToPlan(this.reconcileUserAssignment() ?? BASELINE_LAYOUT), RAINFALL_DATASETS.two_storm_teaching, false);
+        const preS2User = simUser.steps[1].sites;
+        const freeSummary = ROOF_ORDER.filter((r) => preS2User[r].capacityM3 > 0)
+          .map((r) => `${r}: ${preS2User[r].freeCapacityM3.toFixed(1)} m³ free`)
+          .join(' · ');
+
+        this.bottomStripEl.innerHTML = `
+          <span><strong>Free space before Storm 2 (Your plan):</strong> ${freeSummary}</span>
+          <span>C×2 + D×1: <strong>${simCD.totalCapturedOnceM3.toFixed(1)} m³</strong> vs Your plan: <strong>${simUser.totalCapturedOnceM3.toFixed(1)} m³</strong></span>
+        `;
+      } else {
+        const opt = optimizeMixedRetrofit(this.state.sites, RAINFALL_DATASETS.planning_oct, this.state.budgetUsd, this.state.gardenAvailable);
+        const tradeText = opt.sameWinner
+          ? `Same plan (${formatPlanLabel(opt.leastOutlet.plan)}) wins both least runoff to outlet and most water reused.`
+          : `Trade-off: Most reused (${formatPlanLabel(opt.mostReused.plan)}) reuses +${opt.reuseTradeoffM3.toFixed(1)} m³, sends +${opt.outletTradeoffM3.toFixed(1)} m³ more to outlet, and differs by $${Math.abs(opt.costDifferenceUsd).toLocaleString()}.`;
+        this.bottomStripEl.innerHTML = `
+          <span><strong>Budget optimizer (${opt.feasibleCount} feasible plans):</strong> ${tradeText}</span>
+          <span>Prototype cost estimates only (capital &amp; O&amp;M kept separate).</span>
+        `;
+      }
+      return;
+    }
+
+    // Step 3: Shared Timeline + Blind Storm Challenge Leaderboard
+    const ds = RAINFALL_DATASETS[this.state.replayDatasetId];
+    const stepChips = ds.steps
+      .map(
+        (s, idx) =>
+          `<button type="button" class="step-chip ${idx === this.state.replayStepIndex ? 'step-chip--active' : ''}" data-step-idx="${idx}">${s.label}</button>`,
+      )
+      .join('');
+
+    // Lock plans evaluated on Planning Period (Oct 14–18), then evaluate ALL on active `ds`!
+    const planningDs = RAINFALL_DATASETS.planning_oct;
+    const singleStormDs = { ...planningDs, steps: [planningDs.steps[0]] };
+
+    const noRetrofitPlan: RetrofitPlan = { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false };
+    const biggestFirstPlan = tankAssignmentToPlan(selectBiggestRoofsBaseline(
+      ROOF_ORDER.map((id) => ({
+        id,
+        objectId: this.state.sites[id].objectId,
+        areaM2: this.state.sites[id].areaM2,
+        connectableShare: this.state.sites[id].connectableShare,
+        available: this.state.sites[id].available,
+      })),
+    ) ?? BASELINE_LAYOUT);
+    const best1StormPlan = optimizeMixedRetrofit(this.state.sites, singleStormDs, this.state.budgetUsd, this.state.gardenAvailable).leastOutlet.plan;
+    const bestPlanningPlan = optimizeMixedRetrofit(this.state.sites, planningDs, this.state.budgetUsd, this.state.gardenAvailable).leastOutlet.plan;
+    const activePlans = this.getCurrentActivePlans();
+
+    const entries: Array<{ label: string; sim: SimulationSummary }> = [
+      { label: 'No retrofit', sim: simulateNetwork(this.state.sites, noRetrofitPlan, ds, this.state.gardenAvailable) },
+      { label: 'Biggest roofs', sim: simulateNetwork(this.state.sites, biggestFirstPlan, ds, this.state.gardenAvailable) },
+      { label: 'Best 1-storm', sim: simulateNetwork(this.state.sites, best1StormPlan, ds, this.state.gardenAvailable) },
+      { label: 'Best planning', sim: simulateNetwork(this.state.sites, bestPlanningPlan, ds, this.state.gardenAvailable) },
+      { label: 'Your plan', sim: simulateNetwork(this.state.sites, activePlans.rightPlan, ds, this.state.gardenAvailable) },
+    ];
+
+    const minOutlet = Math.min(...entries.map((e) => e.sim.totalOutletM3));
+    const chipsHtml = entries
+      .map((e) => {
+        const isBest = Math.abs(e.sim.totalOutletM3 - minOutlet) < 0.05;
+        return `<span class="lb-item ${isBest ? 'lb-item--best' : ''}">${e.label}: <strong>${e.sim.totalOutletM3.toFixed(1)} m³</strong> out · ${e.sim.totalReusedM3.toFixed(1)} reused · ${e.sim.totalInfiltratedM3.toFixed(1)} infil</span>`;
+      })
+      .join('');
+
+    this.bottomStripEl.innerHTML = `
+      <div class="timeline-steps">${stepChips}</div>
+      <div class="leaderboard-row">${chipsHtml}</div>
+    `;
+
+    this.bottomStripEl.querySelectorAll<HTMLButtonElement>('.step-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.stopReplayTimer();
+        this.state.replayStepIndex = Number(btn.dataset.stepIdx);
+        this.state.pausedBeforeStorm2 = false;
+        this.updateUI();
+      });
+    });
+  }
+
+  private renderMaps(): void {
+    const active = this.getCurrentActivePlans();
+    const ds =
+      this.state.step === 'trace'
+        ? {
+            ...RAINFALL_DATASETS.two_storm_teaching,
+            steps: [
+              {
+                index: 0,
+                label: `${this.state.traceRainfallMm} mm`,
+                phase: 'storm1' as const,
+                rainfallMm: this.state.traceRainfallMm,
+                dryDays: 0,
+              },
+            ],
+          }
+        : RAINFALL_DATASETS[active.datasetId];
+
+    const stepIdx =
+      this.state.step === 'replay'
+        ? Math.min(this.state.replayStepIndex, ds.steps.length - 1)
+        : ds.steps.length - 1;
+
+    const leftSim = simulateNetwork(this.state.sites, active.leftPlan, ds, this.state.gardenAvailable);
+    const rightSim = simulateNetwork(this.state.sites, active.rightPlan, ds, this.state.gardenAvailable);
+
+    const availableByRoof: Record<RoofId, boolean> = {
+      A: this.state.sites.A.available,
+      B: this.state.sites.B.available,
+      C: this.state.sites.C.available,
+      D: this.state.sites.D.available,
+    };
+
+    const now = performance.now();
+    const selectedRoofId = this.state.selection?.kind === 'roof' ? this.state.selection.roofId : null;
+    const selectedRouteId = this.state.selection?.kind === 'route' ? this.state.selection.route.id : null;
+
+    this.leftCanvas.render({
+      stepResult: leftSim.steps[stepIdx],
+      plan: active.leftPlan,
+      availableByRoof,
+      selectedOutletId: this.state.selectedOutletId,
+      selectedRoofId,
+      selectedRouteId,
+      selectedPaved: this.state.selection?.kind === 'paved',
+      selectedGarden: this.state.selection?.kind === 'garden',
+      hoveredRoofId: this.state.hoveredRoofId,
+      dimNonContributing: this.state.step === 'trace',
+      showFillBars: this.state.step !== 'trace',
+      showRoutes: this.state.step === 'trace' || this.state.step === 'replay',
+      draggableTanksAssignment: null,
+      dragState: null,
+      armedMove: null,
+      tankMoveTransition: null,
+      animClockMs: now,
+      maxRouteVolumeM3: 150,
+    });
+
+    if (!this.rightCardEl.hidden) {
+      const draggable = this.getDraggableAssignmentFor(true);
+      this.rightCanvas.render({
+        stepResult: rightSim.steps[stepIdx],
+        plan: active.rightPlan,
+        availableByRoof,
+        selectedOutletId: this.state.selectedOutletId,
+        selectedRoofId,
+        selectedRouteId,
+        selectedPaved: this.state.selection?.kind === 'paved',
+        selectedGarden: this.state.selection?.kind === 'garden',
+        hoveredRoofId: this.state.hoveredRoofId,
+        dimNonContributing: false,
+        showFillBars: true,
+        showRoutes: this.state.step === 'replay',
+        draggableTanksAssignment: draggable,
+        dragState: this.state.dragState,
+        armedMove: this.state.armedMove,
+        tankMoveTransition: this.state.tankMoveTransition,
+        animClockMs: now,
+        maxRouteVolumeM3: 150,
+      });
+    }
   }
 }
