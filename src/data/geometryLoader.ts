@@ -1,3 +1,4 @@
+import bundledContext from './context.json';
 import bundledFootprints from './footprints.json';
 import type { RoofId, RoofScenarioConfig } from './scenario';
 
@@ -15,11 +16,24 @@ export interface BundledFootprintsPayload {
   readonly features: readonly BundledFeature[];
 }
 
+export interface BundledContextPayload {
+  readonly buildings: readonly {
+    readonly objectId: number;
+    readonly rings: readonly (readonly (readonly number[])[])[];
+  }[];
+  readonly streets: readonly {
+    readonly objectId: number;
+    readonly name: string;
+    readonly paths: readonly (readonly (readonly number[])[])[];
+  }[];
+}
+
 export interface ProjectedFootprint {
   readonly roofId: RoofId;
   readonly objectId: number;
   readonly ringsMeters: readonly Ring2D[];
   readonly centroidMeters: Point2D;
+  readonly schematicHeightM: number;
   readonly boundsMeters: {
     readonly minX: number;
     readonly minY: number;
@@ -28,10 +42,24 @@ export interface ProjectedFootprint {
   };
 }
 
+export interface ProjectedContextBuilding {
+  readonly objectId: number;
+  readonly ringsMeters: readonly Ring2D[];
+  readonly schematicHeightM: number;
+}
+
+export interface ProjectedContextStreet {
+  readonly objectId: number;
+  readonly name: string;
+  readonly pathsMeters: readonly Ring2D[];
+}
+
 export interface FootprintGeometryDataset {
   readonly mode: 'real' | 'schematic';
   readonly viewLabel: string;
   readonly footprints: Record<RoofId, ProjectedFootprint>;
+  readonly contextBuildings: readonly ProjectedContextBuilding[];
+  readonly contextStreets: readonly ProjectedContextStreet[];
   readonly boundsMeters: {
     readonly minX: number;
     readonly minY: number;
@@ -140,6 +168,7 @@ export function buildSchematicGeometry(
       objectId: roof.objectId,
       ringsMeters: [ring],
       centroidMeters: [cx, cy],
+      schematicHeightM: roof.schematicHeightM,
       boundsMeters: {
         minX: cx - hw,
         minY: cy - hh,
@@ -157,6 +186,8 @@ export function buildSchematicGeometry(
     mode: 'schematic',
     viewLabel: 'Schematic view',
     footprints,
+    contextBuildings: [],
+    contextStreets: [],
     boundsMeters: allBounds,
   };
 }
@@ -164,6 +195,7 @@ export function buildSchematicGeometry(
 export function loadFootprintGeometry(
   roofs: readonly RoofScenarioConfig[],
   payload: BundledFootprintsPayload = bundledFootprints as BundledFootprintsPayload,
+  contextPayload: BundledContextPayload = bundledContext as BundledContextPayload,
 ): FootprintGeometryDataset {
   const featureByOid = new Map<number, BundledFeature>();
   for (const feature of payload.features ?? []) {
@@ -177,7 +209,6 @@ export function loadFootprintGeometry(
     return buildSchematicGeometry(roofs);
   }
 
-  // Compute reference center in WGS84 across all four roofs for local tangent-plane projection
   let lonSum = 0;
   let latSum = 0;
   let ptCount = 0;
@@ -212,9 +243,25 @@ export function loadFootprintGeometry(
       objectId: roof.objectId,
       ringsMeters,
       centroidMeters,
+      schematicHeightM: roof.schematicHeightM,
       boundsMeters: computeBounds(ringsMeters),
     };
   }
+
+  const contextBuildings: ProjectedContextBuilding[] = (contextPayload.buildings ?? []).map(
+    (b) => ({
+      objectId: b.objectId,
+      ringsMeters: b.rings.map((ring) => ring.map(projectPoint)),
+      // Deterministic subtle schematic height variation (5.5m - 8m)
+      schematicHeightM: 5.5 + ((b.objectId % 5) * 0.6),
+    }),
+  );
+
+  const contextStreets: ProjectedContextStreet[] = (contextPayload.streets ?? []).map((s) => ({
+    objectId: s.objectId,
+    name: s.name,
+    pathsMeters: s.paths.map((path) => path.map(projectPoint)),
+  }));
 
   const boundsMeters = computeBounds(
     Object.values(footprints).flatMap((fp) => fp.ringsMeters),
@@ -224,14 +271,12 @@ export function loadFootprintGeometry(
     mode: 'real',
     viewLabel: 'Real Brampton building footprints',
     footprints,
+    contextBuildings,
+    contextStreets,
     boundsMeters,
   };
 }
 
-/**
- * Ready-to-use live ArcGIS fetcher kept separate from scenario assumptions
- * so the geometry dataset can be refreshed or loaded dynamically when online.
- */
 export async function fetchLiveFootprints(
   queryUrl: string,
   roofs: readonly RoofScenarioConfig[],

@@ -18,6 +18,8 @@ export interface TankAssignment {
   readonly secondary: RoofId;
 }
 
+export type TankRole = 'primary' | 'secondary';
+
 export interface RoofEvaluation {
   readonly id: RoofId;
   readonly objectId: number;
@@ -404,6 +406,127 @@ export function computeExclusionLoss(
     withAvailable,
     current,
   };
+}
+
+export interface RoofComparisonDelta {
+  readonly roofId: RoofId;
+  readonly uncapturedDeltaM3: number;
+  readonly capturedDeltaM3: number;
+  readonly tankDelta: number;
+}
+
+export function computeLayoutDeltas(
+  before: LayoutEvaluation,
+  after: LayoutEvaluation,
+): {
+  readonly byRoof: Record<RoofId, RoofComparisonDelta>;
+  readonly netUncapturedDeltaM3: number;
+  readonly netCapturedDeltaM3: number;
+  readonly maxAbsRoofDeltaM3: number;
+} {
+  const byRoof = {} as Record<RoofId, RoofComparisonDelta>;
+  let maxAbsRoofDeltaM3 = 0;
+
+  for (const roofId of Object.keys(before.roofs) as RoofId[]) {
+    const bRoof = before.roofs[roofId];
+    const aRoof = after.roofs[roofId];
+    const uncapturedDeltaM3 = aRoof.uncapturedM3 - bRoof.uncapturedM3;
+    const capturedDeltaM3 = aRoof.capturedM3 - bRoof.capturedM3;
+    const tankDelta = aRoof.tankCount - bRoof.tankCount;
+    byRoof[roofId] = {
+      roofId,
+      uncapturedDeltaM3,
+      capturedDeltaM3,
+      tankDelta,
+    };
+    maxAbsRoofDeltaM3 = Math.max(maxAbsRoofDeltaM3, Math.abs(uncapturedDeltaM3));
+  }
+
+  return {
+    byRoof,
+    netUncapturedDeltaM3: after.totalUncapturedM3 - before.totalUncapturedM3,
+    netCapturedDeltaM3: after.totalCapturedM3 - before.totalCapturedM3,
+    maxAbsRoofDeltaM3,
+  };
+}
+
+/**
+ * Transfers the 2-tank group ('primary') or 1-tank group ('secondary') to `targetRoofId`
+ * while strictly preserving the 2+1 split across two distinct roofs.
+ * If `targetRoofId` holds the other group, the two groups swap roofs.
+ */
+export function transferTankGroup(
+  assignment: TankAssignment,
+  role: TankRole,
+  targetRoofId: RoofId,
+): TankAssignment {
+  if (role === 'primary') {
+    if (targetRoofId === assignment.primary) return assignment;
+    if (targetRoofId === assignment.secondary) {
+      return { primary: targetRoofId, secondary: assignment.primary };
+    }
+    return { primary: targetRoofId, secondary: assignment.secondary };
+  }
+
+  if (targetRoofId === assignment.secondary) return assignment;
+  if (targetRoofId === assignment.primary) {
+    return { primary: assignment.secondary, secondary: targetRoofId };
+  }
+  return { primary: assignment.primary, secondary: targetRoofId };
+}
+
+export function previewTankTransfer(
+  roofs: readonly RoofAssumption[],
+  assignment: TankAssignment,
+  role: TankRole,
+  targetRoofId: RoofId,
+  rainfallMm: number,
+  params: ModelParams,
+): {
+  readonly nextAssignment: TankAssignment;
+  readonly currentCapturedM3: number;
+  readonly nextCapturedM3: number;
+  readonly captureDeltaM3: number;
+} {
+  const nextAssignment = transferTankGroup(assignment, role, targetRoofId);
+  const currentEval = evaluateLayout(roofs, assignment, rainfallMm, params);
+  const nextEval = evaluateLayout(roofs, nextAssignment, rainfallMm, params);
+  return {
+    nextAssignment,
+    currentCapturedM3: currentEval.totalCapturedM3,
+    nextCapturedM3: nextEval.totalCapturedM3,
+    captureDeltaM3: nextEval.totalCapturedM3 - currentEval.totalCapturedM3,
+  };
+}
+
+export function reconcileAssignmentWithAvailability(
+  roofs: readonly RoofAssumption[],
+  assignment: TankAssignment,
+): TankAssignment | null {
+  const eligible = getEligibleRoofs(roofs);
+  if (eligible.length < 2) return null;
+
+  const eligibleIds = new Set(eligible.map((r) => r.id));
+  const sortedByArea = [...eligible].sort((a, b) => b.areaM2 - a.areaM2);
+
+  let primary = assignment.primary;
+  let secondary = assignment.secondary;
+
+  if (!eligibleIds.has(primary) && !eligibleIds.has(secondary)) {
+    return { primary: sortedByArea[0].id, secondary: sortedByArea[1].id };
+  }
+  if (!eligibleIds.has(primary)) {
+    const replacement = sortedByArea.find((r) => r.id !== secondary);
+    if (!replacement) return null;
+    primary = replacement.id;
+  }
+  if (!eligibleIds.has(secondary)) {
+    const replacement = sortedByArea.find((r) => r.id !== primary);
+    if (!replacement) return null;
+    secondary = replacement.id;
+  }
+
+  return primary !== secondary ? { primary, secondary } : null;
 }
 
 /**

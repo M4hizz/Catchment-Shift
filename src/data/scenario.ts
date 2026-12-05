@@ -6,6 +6,7 @@ export interface RoofScenarioConfig {
   readonly label: string;
   readonly areaM2: number;
   readonly defaultConnectableShare: number;
+  readonly schematicHeightM: number;
 }
 
 export interface ScenarioDefaults {
@@ -38,6 +39,7 @@ export const SCENARIO_ROOFS: readonly RoofScenarioConfig[] = [
     label: 'Roof A',
     areaM2: 18137,
     defaultConnectableShare: 0.2,
+    schematicHeightM: 9.5,
   },
   {
     id: 'B',
@@ -45,6 +47,7 @@ export const SCENARIO_ROOFS: readonly RoofScenarioConfig[] = [
     label: 'Roof B',
     areaM2: 13340,
     defaultConnectableShare: 0.3,
+    schematicHeightM: 8.5,
   },
   {
     id: 'C',
@@ -52,6 +55,7 @@ export const SCENARIO_ROOFS: readonly RoofScenarioConfig[] = [
     label: 'Roof C',
     areaM2: 11897,
     defaultConnectableShare: 0.85,
+    schematicHeightM: 8.0,
   },
   {
     id: 'D',
@@ -59,5 +63,6 @@ export const SCENARIO_ROOFS: readonly RoofScenarioConfig[] = [
     label: 'Roof D',
     areaM2: 9590,
     defaultConnectableShare: 0.75,
+    schematicHeightM: 7.5,
   },
 ];

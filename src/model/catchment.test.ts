@@ -4,11 +4,15 @@ import {
   BASELINE_LAYOUT,
   analyzeShareThreshold,
   computeExclusionLoss,
+  computeLayoutDeltas,
   evaluateComparison,
   evaluateLayout,
   generateCandidateLayouts,
+  previewTankTransfer,
+  reconcileAssignmentWithAvailability,
   selectBiggestRoofsBaseline,
   solveOptimalLayout,
+  transferTankGroup,
   type RoofAssumption,
 } from './catchment';
 
@@ -189,5 +193,50 @@ describe('catchment model', () => {
     if (unavailableThreshold.kind === 'unavailable') {
       expect(unavailableThreshold.lossIfExcludedM3).toBeCloseTo(19.2495, 4);
     }
+  });
+
+  it('computes per-roof uncaptured runoff deltas at 10 mm and zero change at 30 mm tie', () => {
+    const cmp10 = evaluateComparison(DEFAULT_ROOFS, 10, 10, DEFAULT_PARAMS);
+    expect(cmp10.eligible).toBe(true);
+    if (!cmp10.eligible) return;
+
+    const deltas10 = computeLayoutDeltas(cmp10.baselineFinal, cmp10.optimizedFinal);
+    expect(deltas10.byRoof.A.uncapturedDeltaM3).toBeCloseTo(32.6466, 4);
+    expect(deltas10.byRoof.B.uncapturedDeltaM3).toBeCloseTo(36.018, 4);
+    expect(deltas10.byRoof.C.uncapturedDeltaM3).toBeCloseTo(-80, 4);
+    expect(deltas10.byRoof.D.uncapturedDeltaM3).toBeCloseTo(-40, 4);
+    expect(deltas10.netUncapturedDeltaM3).toBeCloseTo(-51.3354, 4);
+
+    const cmp30 = evaluateComparison(DEFAULT_ROOFS, 30, 30, DEFAULT_PARAMS);
+    expect(cmp30.eligible).toBe(true);
+    if (!cmp30.eligible) return;
+
+    const deltas30 = computeLayoutDeltas(cmp30.baselineFinal, cmp30.optimizedFinal);
+    expect(deltas30.netUncapturedDeltaM3).toBeCloseTo(0, 6);
+    expect(deltas30.maxAbsRoofDeltaM3).toBeCloseTo(0, 6);
+  });
+
+  it('transfers 2-tank and 1-tank groups while preserving the 2+1 split', () => {
+    // Move 2-tank group from A to D while keeping B fixed -> D×2 + B×1 (100.8 m³ at 10 mm)
+    const afterMove = transferTankGroup(BASELINE_LAYOUT, 'primary', 'D');
+    expect(afterMove).toEqual({ primary: 'D', secondary: 'B' });
+
+    const preview = previewTankTransfer(DEFAULT_ROOFS, BASELINE_LAYOUT, 'primary', 'D', 10, DEFAULT_PARAMS);
+    expect(preview.nextAssignment).toEqual({ primary: 'D', secondary: 'B' });
+    expect(preview.nextCapturedM3).toBeCloseTo(100.7505, 4);
+    expect(preview.captureDeltaM3).toBeCloseTo(32.0859, 4);
+
+    // Dropping a group onto the roof holding the other group swaps them cleanly
+    const swapped = transferTankGroup({ primary: 'D', secondary: 'B' }, 'primary', 'B');
+    expect(swapped).toEqual({ primary: 'B', secondary: 'D' });
+
+    // Excluding a roof holding tanks reconciles to eligible sites
+    const withoutC: RoofAssumption[] = DEFAULT_ROOFS.map((r) =>
+      r.id === 'C' ? { ...r, available: false } : r,
+    );
+    const reconciled = reconcileAssignmentWithAvailability(withoutC, { primary: 'C', secondary: 'D' });
+    expect(reconciled).not.toBeNull();
+    expect(reconciled!.primary).not.toBe('C');
+    expect(reconciled!.secondary).toBe('D');
   });
 });

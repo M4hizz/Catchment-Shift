@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "fetch-footprints": "node scripts/fetch-footprints.mjs"
+    "fetch-footprints": "node scripts/fetch-footprints.mjs",
+    "fetch-context": "node scripts/fetch-context.mjs"
   },
   "devDependencies": {
     "typescript": "^5.7.2",

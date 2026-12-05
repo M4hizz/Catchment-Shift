@@ -1,6 +1,6 @@
 # Catchment Shift
 
-Catchment Shift simulates rooftop runoff and compares where to place rainwater tanks using real Brampton building footprints and editable storm scenarios.
+Catchment Shift simulates rooftop runoff and lets stormwater planners move rainwater tank groups directly on an interactive Brampton neighbourhood map while comparing their plan against the optimal layout.
 
 ## Quick Start
 
@@ -16,34 +16,22 @@ npm test
 npm run build
 ```
 
-To refresh the bundled City of Brampton building footprints from ArcGIS (offline copy already bundled in `src/data/footprints.json`):
+To refresh the bundled City of Brampton footprints and street network from ArcGIS (offline copies are already bundled in `src/data/footprints.json` and `src/data/context.json`):
 
 ```bash
 npm run fetch-footprints
+npm run fetch-context
 ```
 
-## Recommended 20-Second Demo Sequence
+## Demo Sequence
 
-1. **Run the 10 mm storm:** Click **Run storm** to watch the biggest-roofs-first layout (`A×2 + B×1`) fill. It captures **68.7 m³** and leaves **51.3 m³ unused** tank capacity.
-2. **Optimize placement:** Click **Optimize placement**. The three tank markers move on the right map to `C×2 + D×1`, then both maps automatically replay the 10 mm storm from empty tanks. The optimized layout captures **120.0 m³** (**All three tanks full**, **+51.3 m³** over baseline).
-3. **Inspect and challenge the recommendation:**
-   - Select **Roof C** (by clicking it on either map or using the keyboard roof tabs) to view its flow breakdown (`107.07 m³ roof runoff → 91.01 m³ reaches storage → 80.00 m³ captured`, with bypass and overflow shown separately) and the **What to verify** threshold (~60% connectable share).
-   - Drop Roof C's connectable share to **50%** to watch placement shift to `D×2 + C×1` (**104.7 m³** captured), or uncheck **Available for installation** on Roof C to see placement shift to `D×2 + B×1` (**100.8 m³** captured, **19.2 m³ less than with C available**).
-4. **Compare a larger storm:** Click **Reset**, then select the **30 mm** preset. Both plans fill all three tanks (**120.0 m³**) and tie (**Same capture**), with the solver retaining the baseline.
+1. **Initial scene (10 mm):** Opens at `A×2 + B×1` (**Your placement: 68.7 m³**, **Best placement: 120.0 m³** `C×2 + D×1`) over a tilted neighbourhood scene with surrounding Brampton buildings and `SEARCH_NAME` street labels.
+2. **Move tanks directly:** Drag the `2×40 m³` tray from Roof **A** onto Roof **D** (or click the tray then click Roof **D** / press `D`). Target roofs highlight with a live capture preview, and dropping updates **Your placement** to `D×2 + B×1` (**100.8 m³**).
+3. **Undo & Find best placement:** Click **Undo** to revert to `A×2 + B×1`, or click **Find best placement** to move tanks to `C×2 + D×1` (**120.0 m³**) with animated roof color transitions and per-roof uncaptured delta callouts.
+4. **Inspect & scrub the storm:** Click any roof (e.g. **Roof C**) to open its compact proportional flow diagram (**Captured / Bypass / Overflow**), **Connectable share**, **Available for installation**, and local switch threshold (`Near this switch: the second tank goes to D at 60% and to C at 61%`). Use **Play storm** or the **Cumulative rainfall** scrubber (`0–40 mm`, with `10 mm` and `30 mm` presets — at `30 mm`, both plans tie at `120.0 m³`).
 
-## Data Source
+## Data Sources & Model Assumptions
 
-- **Building footprints:** City of Brampton public ArcGIS FeatureServer (`OBJECTID`s `174791`, `174764`, `174763`, `174771`), bundled offline in `src/data/footprints.json`.
-- Footprint polygons are real GIS geometry and horizontal footprint areas are used as a proxy for roof catchment areas.
-
-## Model Assumptions
-
-- **Storm & drainage defaults:** `10 mm` rainfall (editable `0–40 mm`), `0.90` runoff coefficient, and three initially empty `40 m³` tanks (`120 m³` total capacity) placed in a `2 + 1` split across two eligible buildings. No drawdown occurs during the storm.
-- **Per-roof water balance:**
-  - `Runoff = area_m² × (rainfall_mm / 1000) × 0.90`
-  - `Connected runoff = runoff × connectable_share` (for roofs with tanks)
-  - `Captured = min(connected_runoff, tank_count × 40 m³)`
-  - `Bypass = runoff − connected_runoff` (or all runoff when a roof has `0` tanks)
-  - `Overflow = connected_runoff − captured`
-- **Tie-breaking & eligibility:** The optimizer evaluates all ordered pairs of distinct roofs marked **Available for installation** (`12` pairs when all four roofs are eligible). The biggest-roofs-first baseline selects the two largest eligible roofs. Ties within `1e-6 m³` retain the baseline.
-- **Scope:** Results represent modeled rooftop runoff capture under example scenario parameters, not measured field drainage performance, flood mitigation, or tap-water savings.
+- **Candidate & context footprints:** City of Brampton public ArcGIS `Building_Footprints/FeatureServer/0` (`OBJECTID`s `174791`, `174764`, `174763`, `174771` plus 183 surrounding buildings), with horizontal footprint areas used as a roof area proxy and schematic building heights for display.
+- **Street network:** City of Brampton `Brampton_Plan_Schedule_3C_Streets_Network/FeatureServer/0` (`SEARCH_NAME` labels).
+- **Defaults:** `10 mm` rainfall (`0–40 mm`), `0.90` runoff coefficient, and three initially empty `40 m³` tanks (`120 m³` capacity) constrained to a `2 + 1` split across two eligible sites.

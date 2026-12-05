@@ -1,10 +1,17 @@
-import type { FootprintGeometryDataset, Point2D } from '../data/geometryLoader';
+import type {
+  FootprintGeometryDataset,
+  Point2D,
+  ProjectedFootprint,
+  Ring2D,
+} from '../data/geometryLoader';
 import type { RoofId } from '../data/scenario';
 import {
-  getTankCount,
+  formatLayoutLabel,
   type LayoutEvaluation,
+  type RoofComparisonDelta,
   type RoofEvaluation,
   type TankAssignment,
+  type TankRole,
 } from '../model/catchment';
 
 export interface TankMoveTransition {
@@ -13,16 +20,42 @@ export interface TankMoveTransition {
   readonly progress: number;
 }
 
-export interface MapRenderState {
-  readonly layout: LayoutEvaluation;
-  readonly hasValidPlan: boolean;
-  readonly hideTanks?: boolean;
-  readonly selectedRoofId: RoofId;
-  readonly hoveredRoofId: RoofId | null;
-  readonly tankMoveTransition: TankMoveTransition | null;
-  readonly isPlayingStorm: boolean;
-  readonly animClockMs: number;
+export interface DragState {
+  readonly role: TankRole;
+  readonly sourceRoofId: RoofId;
+  readonly pointerX: number;
+  readonly pointerY: number;
+  readonly isDragging: boolean;
+  readonly hoverTargetRoofId: RoofId | null;
+  readonly previewText: string | null;
 }
+
+export interface ArmedMoveState {
+  readonly role: TankRole;
+  readonly sourceRoofId: RoofId;
+  readonly hoverTargetRoofId: RoofId | null;
+  readonly previewText: string | null;
+}
+
+export interface NeighborhoodRenderState {
+  readonly layout: LayoutEvaluation;
+  readonly previousLayout: LayoutEvaluation | null;
+  readonly colorBlendProgress: number;
+  readonly maxRoofRunoffM3: number;
+  readonly hasValidPlan: boolean;
+  readonly selectedRoofId: RoofId | null;
+  readonly hoveredRoofId: RoofId | null;
+  readonly hoveredTankRole: TankRole | null;
+  readonly dragState: DragState | null;
+  readonly armedMove: ArmedMoveState | null;
+  readonly tankMoveTransition: TankMoveTransition | null;
+  readonly affectedDeltas: Record<RoofId, RoofComparisonDelta> | null;
+}
+
+export type HitResult =
+  | { readonly kind: 'tank'; readonly role: TankRole; readonly roofId: RoofId }
+  | { readonly kind: 'roof'; readonly roofId: RoofId }
+  | null;
 
 interface ViewportTransform {
   readonly scale: number;
@@ -32,35 +65,47 @@ interface ViewportTransform {
   readonly height: number;
 }
 
-interface TankSlotSpec {
+interface TankTrayRect {
+  readonly role: TankRole;
   readonly roofId: RoofId;
-  readonly slotIndex: number;
-  readonly center: Point2D;
+  readonly cx: number;
+  readonly cy: number;
+  readonly w: number;
+  readonly h: number;
 }
 
-const TANK_CLUSTER_OFFSETS: Record<
-  RoofId,
-  { dx: number; dy: number; captionOffsetY: number }
-> = {
-  A: { dx: -62, dy: -2, captionOffsetY: 31 },
-  B: { dx: -52, dy: -44, captionOffsetY: -31 },
-  C: { dx: -14, dy: 54, captionOffsetY: 30 },
-  D: { dx: 70, dy: 2, captionOffsetY: 30 },
-};
-
+const PITCH_Y = 0.78;
+const HEIGHT_PX_SCALE = 0.78;
 const ROOF_ORDER: readonly RoofId[] = ['A', 'B', 'C', 'D'];
 
-const RAIN_STREAKS: ReadonlyArray<{ xFrac: number; yFrac: number; speed: number; len: number }> =
-  Array.from({ length: 20 }, (_, i) => ({
-    xFrac: ((i * 73 + 19) % 100) / 100,
-    yFrac: ((i * 41 + 7) % 100) / 100,
-    speed: 0.24 + (i % 4) * 0.04,
-    len: 10 + (i % 3) * 4,
-  }));
+const CALLOUT_OFFSETS: Record<RoofId, { dx: number; dy: number }> = {
+  A: { dx: -114, dy: 0 },
+  B: { dx: -102, dy: -46 },
+  C: { dx: -24, dy: 58 },
+  D: { dx: 102, dy: 8 },
+};
 
 function easeOutCubic(t: number): number {
   const clamped = Math.max(0, Math.min(1, t));
   return 1 - Math.pow(1 - clamped, 3);
+}
+
+function lerpChannel(a: number, b: number, t: number): number {
+  return Math.round(a + (b - a) * Math.max(0, Math.min(1, t)));
+}
+
+function lerpRgb(
+  c0: readonly [number, number, number],
+  c1: readonly [number, number, number],
+  t: number,
+): string {
+  return `rgb(${lerpChannel(c0[0], c1[0], t)}, ${lerpChannel(c0[1], c1[1], t)}, ${lerpChannel(c0[2], c1[2], t)})`;
+}
+
+function formatSignedM3(value: number): string {
+  if (Math.abs(value) < 0.05) return '0.0 m³';
+  const prefix = value < 0 ? '−' : '+';
+  return `${prefix}${Math.abs(value).toFixed(1)} m³`;
 }
 
 function pointInRing(px: number, py: number, ring: readonly Point2D[]): boolean {
@@ -73,78 +118,6 @@ function pointInRing(px: number, py: number, ring: readonly Point2D[]): boolean 
     if (intersects) inside = !inside;
   }
   return inside;
-}
-
-function computeViewport(
-  dataset: FootprintGeometryDataset,
-  width: number,
-  height: number,
-): ViewportTransform {
-  const padLeft = 58;
-  const padRight = 68;
-  const padTop = 52;
-  const padBottom = 56;
-
-  const usableW = Math.max(120, width - padLeft - padRight);
-  const usableH = Math.max(120, height - padTop - padBottom);
-
-  const { minX, maxX, minY, maxY } = dataset.boundsMeters;
-  const spanX = Math.max(1, maxX - minX);
-  const spanY = Math.max(1, maxY - minY);
-
-  const scale = Math.min(usableW / spanX, usableH / spanY);
-  const drawnW = spanX * scale;
-  const drawnH = spanY * scale;
-
-  const offsetX = padLeft + (usableW - drawnW) / 2 - minX * scale;
-  const offsetY = padTop + (usableH - drawnH) / 2 + maxY * scale;
-
-  return { scale, offsetX, offsetY, width, height };
-}
-
-function toCanvasPoint(pt: Point2D, vp: ViewportTransform): Point2D {
-  return [vp.offsetX + pt[0] * vp.scale, vp.offsetY - pt[1] * vp.scale];
-}
-
-function getTankClusterCenter(
-  dataset: FootprintGeometryDataset,
-  roofId: RoofId,
-  vp: ViewportTransform,
-): Point2D {
-  const centroid = toCanvasPoint(dataset.footprints[roofId].centroidMeters, vp);
-  const offset = TANK_CLUSTER_OFFSETS[roofId];
-  return [
-    Math.max(44, Math.min(vp.width - 44, centroid[0] + offset.dx)),
-    Math.max(40, Math.min(vp.height - 42, centroid[1] + offset.dy)),
-  ];
-}
-
-function getTankSlotsForAssignment(
-  dataset: FootprintGeometryDataset,
-  assignment: TankAssignment,
-  vp: ViewportTransform,
-): TankSlotSpec[] {
-  const pCenter = getTankClusterCenter(dataset, assignment.primary, vp);
-  const sCenter = getTankClusterCenter(dataset, assignment.secondary, vp);
-  const tankSpacing = 28;
-
-  return [
-    {
-      roofId: assignment.primary,
-      slotIndex: 0,
-      center: [pCenter[0] - tankSpacing / 2, pCenter[1]],
-    },
-    {
-      roofId: assignment.primary,
-      slotIndex: 1,
-      center: [pCenter[0] + tankSpacing / 2, pCenter[1]],
-    },
-    {
-      roofId: assignment.secondary,
-      slotIndex: 0,
-      center: [sCenter[0], sCenter[1]],
-    },
-  ];
 }
 
 function drawRoundedRect(
@@ -169,12 +142,48 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-export class FootprintMapCanvas {
+function computeViewport(
+  dataset: FootprintGeometryDataset,
+  width: number,
+  height: number,
+): ViewportTransform {
+  const padLeft = 110;
+  const padRight = 110;
+  const padTop = 94;
+  const padBottom = 104;
+
+  const usableW = Math.max(200, width - padLeft - padRight);
+  const usableH = Math.max(200, height - padTop - padBottom);
+
+  const { minX, maxX, minY, maxY } = dataset.boundsMeters;
+  const spanX = Math.max(1, maxX - minX);
+  const spanY = Math.max(1, (maxY - minY) * PITCH_Y);
+
+  const scale = Math.min(usableW / spanX, usableH / spanY);
+  const drawnW = spanX * scale;
+  const drawnH = spanY * scale;
+
+  const offsetX = padLeft + (usableW - drawnW) / 2 - minX * scale;
+  const offsetY = padTop + (usableH - drawnH) / 2 + maxY * PITCH_Y * scale;
+
+  return { scale, offsetX, offsetY, width, height };
+}
+
+function toGroundPoint(pt: Point2D, vp: ViewportTransform): Point2D {
+  return [vp.offsetX + pt[0] * vp.scale, vp.offsetY - pt[1] * PITCH_Y * vp.scale];
+}
+
+function toRoofPoint(pt: Point2D, heightM: number, vp: ViewportTransform): Point2D {
+  const [gx, gy] = toGroundPoint(pt, vp);
+  return [gx, gy - heightM * vp.scale * HEIGHT_PX_SCALE];
+}
+
+export class NeighborhoodMapCanvas {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly dataset: FootprintGeometryDataset;
-  private cssWidth = 480;
-  private cssHeight = 310;
+  private cssWidth = 1280;
+  private cssHeight = 720;
 
   constructor(canvas: HTMLCanvasElement, dataset: FootprintGeometryDataset) {
     const context = canvas.getContext('2d');
@@ -196,39 +205,96 @@ export class FootprintMapCanvas {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
-  public hitTest(clientX: number, clientY: number, assignment: TankAssignment | null): RoofId | null {
+  public getRoofScreenAnchor(roofId: RoofId): Point2D {
+    const vp = computeViewport(this.dataset, this.cssWidth, this.cssHeight);
+    const fp = this.dataset.footprints[roofId];
+    return toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
+  }
+
+  private getTankTrayRect(
+    roofId: RoofId,
+    role: TankRole,
+    vp: ViewportTransform,
+  ): TankTrayRect {
+    const fp = this.dataset.footprints[roofId];
+    const [cx, cy] = toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
+    const isPrimary = role === 'primary';
+    const w = isPrimary ? 54 : 42;
+    const h = 44;
+    // Offset slightly upward/above the roof badge so both roof letter and tanks read clearly
+    return {
+      role,
+      roofId,
+      cx,
+      cy: cy - 30,
+      w,
+      h,
+    };
+  }
+
+  public hitTest(
+    clientX: number,
+    clientY: number,
+    assignment: TankAssignment | null,
+    hasValidPlan: boolean,
+  ): HitResult {
     const rect = this.canvas.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
     const vp = computeViewport(this.dataset, this.cssWidth, this.cssHeight);
 
-    for (const roofId of ROOF_ORDER) {
-      const fp = this.dataset.footprints[roofId];
-      for (const ring of fp.ringsMeters) {
-        const canvasRing = ring.map((pt) => toCanvasPoint(pt, vp));
-        if (pointInRing(x, y, canvasRing)) {
-          return roofId;
+    // 1. Check draggable tank group trays first
+    if (hasValidPlan && assignment) {
+      const trays: TankTrayRect[] = [
+        this.getTankTrayRect(assignment.primary, 'primary', vp),
+        this.getTankTrayRect(assignment.secondary, 'secondary', vp),
+      ];
+      for (const tray of trays) {
+        if (
+          x >= tray.cx - tray.w / 2 - 4 &&
+          x <= tray.cx + tray.w / 2 + 4 &&
+          y >= tray.cy - tray.h / 2 - 4 &&
+          y <= tray.cy + tray.h / 2 + 4
+        ) {
+          return { kind: 'tank', role: tray.role, roofId: tray.roofId };
         }
       }
     }
 
-    for (const roofId of ROOF_ORDER) {
-      const centroid = toCanvasPoint(this.dataset.footprints[roofId].centroidMeters, vp);
-      if (Math.hypot(x - centroid[0], y - centroid[1]) <= 20) {
-        return roofId;
-      }
-      if (assignment && getTankCount(assignment, roofId) > 0) {
-        const cluster = getTankClusterCenter(this.dataset, roofId, vp);
-        if (Math.hypot(x - cluster[0], y - cluster[1]) <= 32) {
-          return roofId;
+    // 2. Check elevated candidate roof polygons (sorted south-to-north for visual front priority)
+    const sortedRoofs = [...ROOF_ORDER].sort(
+      (a, b) =>
+        this.dataset.footprints[a].centroidMeters[1] -
+        this.dataset.footprints[b].centroidMeters[1],
+    );
+
+    for (const roofId of sortedRoofs) {
+      const fp = this.dataset.footprints[roofId];
+      for (const ring of fp.ringsMeters) {
+        const roofRing = ring.map((pt) => toRoofPoint(pt, fp.schematicHeightM, vp));
+        if (pointInRing(x, y, roofRing)) {
+          return { kind: 'roof', roofId };
         }
+      }
+    }
+
+    // 3. Fallback proximity to roof badge or callout
+    for (const roofId of sortedRoofs) {
+      const fp = this.dataset.footprints[roofId];
+      const [rx, ry] = toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
+      if (Math.hypot(x - rx, y - ry) <= 20) {
+        return { kind: 'roof', roofId };
+      }
+      const off = CALLOUT_OFFSETS[roofId];
+      if (Math.abs(x - (rx + off.dx)) <= 56 && Math.abs(y - (ry + off.dy)) <= 20) {
+        return { kind: 'roof', roofId };
       }
     }
 
     return null;
   }
 
-  public render(state: MapRenderState): void {
+  public render(state: NeighborhoodRenderState): void {
     const { ctx } = this;
     const w = this.cssWidth;
     const h = this.cssHeight;
@@ -236,78 +302,684 @@ export class FootprintMapCanvas {
 
     ctx.clearRect(0, 0, w, h);
 
-    // Warm off-white municipal map paper
-    ctx.fillStyle = '#f3efe6';
+    // Warm architectural neighbourhood canvas (no graph-paper grid)
+    ctx.fillStyle = '#ece8de';
     ctx.fillRect(0, 0, w, h);
 
-    this.drawGridAndScale(vp);
-    this.drawFootprints(vp, state);
-    this.drawBypassEffects(vp, state);
-    if (state.hasValidPlan && !state.hideTanks) {
-      this.drawSchematicConnectors(vp, state);
+    this.drawStreets(vp);
+    this.drawContextBuildings(vp);
+    this.drawStreetLabels(vp);
+    this.drawCandidateBuildings(vp, state);
+    this.drawRoofLabelsAndCallouts(vp, state);
+    if (state.hasValidPlan) {
+      this.drawTankGroups(vp, state);
     }
-    this.drawRoofLabels(vp, state);
-    if (state.hasValidPlan && !state.hideTanks) {
-      this.drawTanks(vp, state);
-    }
-    if (state.isPlayingStorm && state.layout.totalRunoffM3 > 0.01) {
-      this.drawRainParticles(state.animClockMs);
-    }
+    this.drawDropPreview(vp, state);
+    this.drawMapFurniture(vp);
 
     if (this.dataset.mode === 'schematic') {
       ctx.save();
-      ctx.fillStyle = '#ffffff';
-      drawRoundedRect(ctx, 10, 10, 114, 22, 4);
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      drawRoundedRect(ctx, 16, h - 44, 112, 22, 4);
       ctx.fill();
       ctx.strokeStyle = '#c5bfb2';
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.fillStyle = '#374151';
-      ctx.font = '600 11.5px system-ui, -apple-system, sans-serif';
+      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText('Schematic view', 18, 21);
+      ctx.fillText('Schematic view', 24, h - 33);
       ctx.restore();
     }
   }
 
-  private drawGridAndScale(vp: ViewportTransform): void {
+  private drawStreets(vp: ViewportTransform): void {
+    const { ctx } = this;
+    const streets = this.dataset.contextStreets ?? [];
+    if (streets.length === 0) return;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Outer muted casing
+    ctx.strokeStyle = '#dbd5c7';
+    ctx.lineWidth = Math.max(6, 11 * vp.scale);
+    for (const street of streets) {
+      for (const path of street.pathsMeters) {
+        ctx.beginPath();
+        path.forEach((pt, idx) => {
+          const [gx, gy] = toGroundPoint(pt, vp);
+          if (idx === 0) ctx.moveTo(gx, gy);
+          else ctx.lineTo(gx, gy);
+        });
+        ctx.stroke();
+      }
+    }
+
+    // Inner road ribbon
+    ctx.strokeStyle = '#f8f6f0';
+    ctx.lineWidth = Math.max(4, 7.5 * vp.scale);
+    for (const street of streets) {
+      for (const path of street.pathsMeters) {
+        ctx.beginPath();
+        path.forEach((pt, idx) => {
+          const [gx, gy] = toGroundPoint(pt, vp);
+          if (idx === 0) ctx.moveTo(gx, gy);
+          else ctx.lineTo(gx, gy);
+        });
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawStreetLabels(vp: ViewportTransform): void {
+    const { ctx } = this;
+    const streets = this.dataset.contextStreets ?? [];
+    if (streets.length === 0) return;
+
+    ctx.save();
+    const labeled = new Set<string>();
+    const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+    for (const street of streets) {
+      const name = street.name;
+      if (
+        !name ||
+        name === 'PRIVATE RD' ||
+        name === 'PROPOSED COLLECTOR' ||
+        name.includes('DRIVEWAY') ||
+        labeled.has(name)
+      ) {
+        continue;
+      }
+      const path = street.pathsMeters[0];
+      if (!path || path.length < 2) continue;
+
+      let bestSeg: { mx: number; my: number; angle: number; len: number } | null = null;
+      for (let i = 0; i < path.length - 1; i++) {
+        const [x0, y0] = toGroundPoint(path[i], vp);
+        const [x1, y1] = toGroundPoint(path[i + 1], vp);
+        const mx = (x0 + x1) / 2;
+        const my = (y0 + y1) / 2;
+        // Keep street labels clear of top HUD cards, right panel area, and bottom scrubber
+        if (mx < 90 || mx > vp.width - 350 || my < 105 || my > vp.height - 82) continue;
+        const len = Math.hypot(x1 - x0, y1 - y0);
+        if (!bestSeg || len > bestSeg.len) {
+          let angle = Math.atan2(y1 - y0, x1 - x0);
+          if (angle > Math.PI / 2) angle -= Math.PI;
+          if (angle < -Math.PI / 2) angle += Math.PI;
+          bestSeg = { mx, my, angle, len };
+        }
+      }
+
+      if (!bestSeg || bestSeg.len < 42) continue;
+
+      ctx.font = '700 10px system-ui, -apple-system, sans-serif';
+      const labelW = ctx.measureText(name).width + 12;
+      const box = { x: bestSeg.mx - labelW / 2, y: bestSeg.my - 9, w: labelW, h: 18 };
+      const collides = placedBoxes.some(
+        (b) =>
+          box.x < b.x + b.w &&
+          box.x + box.w > b.x &&
+          box.y < b.y + b.h &&
+          box.y + box.h > b.y,
+      );
+      if (collides) continue;
+
+      labeled.add(name);
+      placedBoxes.push(box);
+
+      ctx.save();
+      ctx.translate(bestSeg.mx, bestSeg.my);
+      ctx.rotate(bestSeg.angle);
+      ctx.fillStyle = '#5f5b52';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.strokeStyle = 'rgba(248, 246, 240, 0.94)';
+      ctx.lineWidth = 3.5;
+      ctx.strokeText(name, 0, 0);
+      ctx.fillText(name, 0, 0);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  private drawContextBuildings(vp: ViewportTransform): void {
+    const { ctx } = this;
+    const buildings = this.dataset.contextBuildings ?? [];
+    if (buildings.length === 0) return;
+
+    ctx.save();
+    for (const b of buildings) {
+      const ring = b.ringsMeters[0];
+      if (!ring || ring.length < 3) continue;
+
+      // Skip buildings far outside viewport for crisp performance
+      const [gx0, gy0] = toGroundPoint(ring[0], vp);
+      if (gx0 < -150 || gx0 > vp.width + 150 || gy0 < -150 || gy0 > vp.height + 150) {
+        continue;
+      }
+
+      this.drawExtrudedMass(ring, b.schematicHeightM, vp, '#e1dcd0', '#cec8ba', '#c4bdb0', false);
+    }
+    ctx.restore();
+  }
+
+  private drawExtrudedMass(
+    ring: Ring2D,
+    heightM: number,
+    vp: ViewportTransform,
+    roofFill: string,
+    wallFill: string,
+    strokeColor: string,
+    withShadow: boolean,
+  ): void {
+    const { ctx } = this;
+    const groundPts = ring.map((pt) => toGroundPoint(pt, vp));
+    const roofPts = ring.map((pt) => toRoofPoint(pt, heightM, vp));
+
+    if (withShadow) {
+      ctx.save();
+      ctx.beginPath();
+      groundPts.forEach(([x, y], idx) => {
+        if (idx === 0) ctx.moveTo(x + 4, y + 4);
+        else ctx.lineTo(x + 4, y + 4);
+      });
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(31, 36, 43, 0.14)';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Draw south/front-facing walls (where screen edge turns downward)
+    ctx.save();
+    ctx.fillStyle = wallFill;
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 0.8;
+    for (let i = 0; i < groundPts.length - 1; i++) {
+      const [gx0, gy0] = groundPts[i];
+      const [gx1, gy1] = groundPts[i + 1];
+      const [rx0, ry0] = roofPts[i];
+      const [rx1, ry1] = roofPts[i + 1];
+
+      // Draw wall quad cleanly
+      ctx.beginPath();
+      ctx.moveTo(gx0, gy0);
+      ctx.lineTo(gx1, gy1);
+      ctx.lineTo(rx1, ry1);
+      ctx.lineTo(rx0, ry0);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Elevated roof top polygon
+    ctx.save();
+    ctx.beginPath();
+    roofPts.forEach(([x, y], idx) => {
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.closePath();
+    ctx.fillStyle = roofFill;
+    ctx.fill();
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 1;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private getRoofColor(roofId: RoofId, state: NeighborhoodRenderState): string {
+    const currentRoof = state.layout.roofs[roofId];
+    if (!currentRoof.available) return '#e5e0d4';
+
+    const scaleMax = Math.max(1, state.maxRoofRunoffM3);
+    const ratioNow = Math.min(1, currentRoof.uncapturedM3 / scaleMax);
+
+    let effectiveRatio = ratioNow;
+    if (state.previousLayout && state.colorBlendProgress < 1) {
+      const prevRoof = state.previousLayout.roofs[roofId];
+      const ratioPrev = Math.min(1, prevRoof.uncapturedM3 / scaleMax);
+      const t = easeOutCubic(state.colorBlendProgress);
+      effectiveRatio = ratioPrev + (ratioNow - ratioPrev) * t;
+    }
+
+    // Shared roof-level uncaptured runoff scale: light slate-stone (low uncaptured) -> rich amber (high uncaptured)
+    if (currentRoof.tankCount > 0 && currentRoof.capturedM3 > 0.05 && currentRoof.uncapturedM3 < currentRoof.runoffM3 * 0.45) {
+      return lerpRgb([214, 228, 248], [224, 152, 62], effectiveRatio);
+    }
+    return lerpRgb([238, 233, 222], [217, 128, 34], effectiveRatio * 0.88);
+  }
+
+  private drawCandidateBuildings(vp: ViewportTransform, state: NeighborhoodRenderState): void {
+    const { ctx } = this;
+
+    // Sort back-to-front (north to south) so tilted buildings overlap naturally
+    const ordered = [...ROOF_ORDER].sort(
+      (a, b) =>
+        this.dataset.footprints[b].centroidMeters[1] -
+        this.dataset.footprints[a].centroidMeters[1],
+    );
+
+    const activeSourceRoof =
+      state.dragState?.isDragging
+        ? state.dragState.sourceRoofId
+        : state.armedMove?.sourceRoofId ?? null;
+    const hoverTargetRoof =
+      state.dragState?.hoverTargetRoofId ?? state.armedMove?.hoverTargetRoofId ?? null;
+
+    for (const roofId of ordered) {
+      const fp: ProjectedFootprint = this.dataset.footprints[roofId];
+      const evalRoof = state.layout.roofs[roofId];
+      const isSelected = state.selectedRoofId === roofId;
+      const isHovered = state.hoveredRoofId === roofId;
+      const isExcluded = !evalRoof.available;
+
+      const isValidDropTarget =
+        activeSourceRoof !== null && !isExcluded && roofId !== activeSourceRoof;
+      const isDropHover = isValidDropTarget && hoverTargetRoof === roofId;
+
+      const roofFill = this.getRoofColor(roofId, state);
+      const wallFill = isExcluded
+        ? '#cbc5b8'
+        : evalRoof.tankCount > 0
+          ? '#93a3b8'
+          : '#b5ab99';
+
+      for (const ring of fp.ringsMeters) {
+        this.drawExtrudedMass(
+          ring,
+          fp.schematicHeightM,
+          vp,
+          roofFill,
+          wallFill,
+          '#4b5563',
+          true,
+        );
+
+        const roofPts = ring.map((pt) => toRoofPoint(pt, fp.schematicHeightM, vp));
+
+        // Excluded diagonal hatch
+        if (isExcluded) {
+          ctx.save();
+          ctx.beginPath();
+          roofPts.forEach(([x, y], idx) => {
+            if (idx === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          });
+          ctx.closePath();
+          ctx.clip();
+          ctx.strokeStyle = 'rgba(107, 114, 128, 0.42)';
+          ctx.lineWidth = 1.2;
+          const b = fp.boundsMeters;
+          const [minX, maxY] = toRoofPoint([b.minX, b.maxY], fp.schematicHeightM, vp);
+          const [maxX, minY] = toRoofPoint([b.maxX, b.minY], fp.schematicHeightM, vp);
+          const span = maxX - minX + (minY - maxY);
+          for (let off = -span; off <= span; off += 9) {
+            ctx.beginPath();
+            ctx.moveTo(minX + off, maxY);
+            ctx.lineTo(minX + off - (minY - maxY), minY);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // Outline highlight for selection, hover, or valid drop target
+        ctx.save();
+        ctx.beginPath();
+        roofPts.forEach(([x, y], idx) => {
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+        ctx.lineJoin = 'round';
+
+        if (isDropHover) {
+          ctx.strokeStyle = '#1d4ed8';
+          ctx.lineWidth = 3.5;
+        } else if (isValidDropTarget) {
+          ctx.strokeStyle = '#2563eb';
+          ctx.lineWidth = 2.4;
+          ctx.setLineDash([6, 4]);
+        } else if (isSelected) {
+          ctx.strokeStyle = '#111827';
+          ctx.lineWidth = 3;
+        } else if (isHovered) {
+          ctx.strokeStyle = '#1f2937';
+          ctx.lineWidth = 2.2;
+        } else if (isExcluded) {
+          ctx.strokeStyle = '#9ca3af';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([4, 4]);
+        } else {
+          ctx.strokeStyle = '#374151';
+          ctx.lineWidth = 1.6;
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  private drawRoofLabelsAndCallouts(vp: ViewportTransform, state: NeighborhoodRenderState): void {
+    const { ctx } = this;
+
+    for (const roofId of ROOF_ORDER) {
+      const fp = this.dataset.footprints[roofId];
+      const evalRoof = state.layout.roofs[roofId];
+      const [rx, ry] = toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
+      const isSelected = state.selectedRoofId === roofId;
+      const isExcluded = !evalRoof.available;
+
+      // Roof letter circle + schematic height tag
+      ctx.save();
+      const radius = 13.5;
+      ctx.beginPath();
+      ctx.arc(rx, ry, radius, 0, Math.PI * 2);
+      ctx.fillStyle = isExcluded ? '#f3f4f6' : isSelected ? '#111827' : '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = isSelected ? 2 : 1.5;
+      ctx.strokeStyle = isExcluded ? '#6b7280' : '#1f242b';
+      ctx.stroke();
+
+      ctx.fillStyle = isExcluded ? '#6b7280' : isSelected ? '#ffffff' : '#111827';
+      ctx.font = '800 13px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(roofId, rx, ry + 0.5);
+
+      // Schematic height micro-tag cleanly below badge
+      const htLabel = isExcluded
+        ? 'Excluded'
+        : `~${fp.schematicHeightM.toFixed(1)}m h`;
+      ctx.font = '600 9.5px system-ui, -apple-system, sans-serif';
+      const hw = ctx.measureText(htLabel).width + 8;
+      drawRoundedRect(ctx, rx - hw / 2, ry + radius + 3, hw, 14, 3);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.fill();
+      ctx.strokeStyle = isExcluded ? '#9ca3af' : '#cfc9bc';
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+      ctx.fillStyle = isExcluded ? '#4b5563' : '#4b5563';
+      ctx.fillText(htLabel, rx, ry + radius + 10.5);
+      ctx.restore();
+
+      // Callout beside each roof showing uncaptured/captured quantities + any recent change delta
+      const off = CALLOUT_OFFSETS[roofId];
+      const ax = Math.max(76, Math.min(vp.width - 76, rx + off.dx));
+      const ay = Math.max(74, Math.min(vp.height - 64, ry + off.dy));
+
+      const delta = state.affectedDeltas?.[roofId];
+      const hasDelta = delta && Math.abs(delta.uncapturedDeltaM3) >= 0.05;
+
+      let line1 = '';
+      let line2 = '';
+      let borderCol = '#b9b2a3';
+      let bgCol = 'rgba(255, 255, 255, 0.95)';
+      let textCol = '#1f242b';
+
+      if (isExcluded) {
+        line1 = `${roofId} · Unavailable`;
+        line2 = `${evalRoof.runoffM3.toFixed(1)} m³ uncaptured`;
+      } else if (hasDelta && delta) {
+        line1 = `${roofId} ${formatSignedM3(delta.uncapturedDeltaM3)} uncap.`;
+        line2 = `${evalRoof.capturedM3.toFixed(1)} m³ cap. · ${evalRoof.uncapturedM3.toFixed(1)} m³ uncap.`;
+        if (delta.uncapturedDeltaM3 < 0) {
+          borderCol = '#1d4ed8';
+          bgCol = 'rgba(239, 246, 255, 0.96)';
+          textCol = '#1e3a8a';
+        } else {
+          borderCol = '#d97706';
+          bgCol = 'rgba(255, 251, 235, 0.96)';
+          textCol = '#92400e';
+        }
+      } else if (evalRoof.tankCount > 0) {
+        line1 = `${roofId} · ${evalRoof.capturedM3.toFixed(1)} m³ captured`;
+        line2 = `${evalRoof.uncapturedM3.toFixed(1)} m³ uncaptured`;
+        borderCol = '#1d4ed8';
+      } else {
+        line1 = `${roofId} · ${evalRoof.uncapturedM3.toFixed(1)} m³ uncap.`;
+        line2 = '0 tanks';
+      }
+
+      ctx.save();
+      ctx.strokeStyle = 'rgba(75, 85, 99, 0.4)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+
+      ctx.font = '700 11.5px system-ui, -apple-system, sans-serif';
+      const w1 = ctx.measureText(line1).width;
+      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+      const w2 = ctx.measureText(line2).width;
+      const bw = Math.max(w1, w2) + 14;
+      const bh = 32;
+      const bx = ax - bw / 2;
+      const by = ay - bh / 2;
+
+      drawRoundedRect(ctx, bx, by, bw, bh, 5);
+      ctx.fillStyle = bgCol;
+      ctx.fill();
+      ctx.strokeStyle = isSelected ? '#111827' : borderCol;
+      ctx.lineWidth = isSelected ? 1.8 : 1.2;
+      ctx.stroke();
+
+      ctx.fillStyle = textCol;
+      ctx.font = '700 11.5px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(line1, ax, by + 10.5);
+
+      ctx.fillStyle = '#4b5563';
+      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+      ctx.fillText(line2, ax, by + 23);
+      ctx.restore();
+    }
+  }
+
+  private drawTankGroups(vp: ViewportTransform, state: NeighborhoodRenderState): void {
+    const assignment = state.layout.assignment;
+
+    if (state.tankMoveTransition && state.tankMoveTransition.progress < 1) {
+      const t = easeOutCubic(state.tankMoveTransition.progress);
+      for (const role of ['primary', 'secondary'] as const) {
+        const fromRoof =
+          role === 'primary'
+            ? state.tankMoveTransition.from.primary
+            : state.tankMoveTransition.from.secondary;
+        const toRoof =
+          role === 'primary'
+            ? state.tankMoveTransition.to.primary
+            : state.tankMoveTransition.to.secondary;
+
+        const rFrom = this.getTankTrayRect(fromRoof, role, vp);
+        const rTo = this.getTankTrayRect(toRoof, role, vp);
+        const lift = Math.sin(Math.PI * t) * 20;
+        const cx = rFrom.cx + (rTo.cx - rFrom.cx) * t;
+        const cy = rFrom.cy + (rTo.cy - rFrom.cy) * t - lift;
+        const evalRoof = state.layout.roofs[toRoof];
+        this.drawSingleTray(cx, cy, role, evalRoof, false, true);
+      }
+      return;
+    }
+
+    const roles: Array<{ role: TankRole; roofId: RoofId }> = [
+      { role: 'primary', roofId: assignment.primary },
+      { role: 'secondary', roofId: assignment.secondary },
+    ];
+
+    for (const { role, roofId } of roles) {
+      const tray = this.getTankTrayRect(roofId, role, vp);
+      const evalRoof = state.layout.roofs[roofId];
+      const isDragged =
+        state.dragState?.isDragging && state.dragState.role === role;
+      const isArmed = state.armedMove?.role === role;
+      const isHovered = state.hoveredTankRole === role;
+
+      if (isDragged && state.dragState) {
+        // Subtle ghost on origin roof + live tray under pointer
+        this.drawSingleTray(tray.cx, tray.cy, role, evalRoof, false, false, true);
+        this.drawSingleTray(
+          state.dragState.pointerX,
+          state.dragState.pointerY,
+          role,
+          evalRoof,
+          true,
+          true,
+        );
+      } else {
+        this.drawSingleTray(
+          tray.cx,
+          tray.cy,
+          role,
+          evalRoof,
+          isArmed || isHovered,
+          isArmed,
+        );
+      }
+    }
+  }
+
+  private drawSingleTray(
+    cx: number,
+    cy: number,
+    role: TankRole,
+    evalRoof: RoofEvaluation,
+    highlighted: boolean,
+    elevated: boolean,
+    ghost = false,
+  ): void {
+    const { ctx } = this;
+    const count = role === 'primary' ? 2 : 1;
+    const w = count === 2 ? 54 : 42;
+    const h = 44;
+    const x = cx - w / 2;
+    const y = cy - h / 2;
+
+    ctx.save();
+    if (ghost) ctx.globalAlpha = 0.35;
+
+    if (elevated) {
+      ctx.shadowColor = 'rgba(17, 24, 39, 0.22)';
+      ctx.shadowBlur = 10;
+      ctx.shadowOffsetY = 4;
+    }
+
+    drawRoundedRect(ctx, x, y, w, h, 6);
+    ctx.fillStyle = highlighted ? '#eff6ff' : '#ffffff';
+    ctx.fill();
+
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = highlighted ? '#1d4ed8' : '#334155';
+    ctx.lineWidth = highlighted ? 2 : 1.4;
+    ctx.stroke();
+
+    // Draw 1 or 2 tank vessels inside the draggable tray
+    const vesselW = 14;
+    const vesselH = 22;
+    const spacing = 19;
+    const startX = count === 2 ? cx - spacing / 2 : cx;
+    const vesselY = cy - 4 - vesselH / 2;
+    const fillRatio = Math.max(0, Math.min(1, evalRoof.fillRatio));
+    const isOverflowing = evalRoof.overflowM3 > 0.05;
+
+    for (let i = 0; i < count; i++) {
+      const vx = startX + i * spacing - vesselW / 2;
+      drawRoundedRect(ctx, vx, vesselY, vesselW, vesselH, 3);
+      ctx.fillStyle = '#f3f4f6';
+      ctx.fill();
+
+      if (fillRatio > 0) {
+        ctx.save();
+        drawRoundedRect(ctx, vx + 1, vesselY + 1, vesselW - 2, vesselH - 2, 2);
+        ctx.clip();
+        const innerH = vesselH - 2;
+        const fh = innerH * fillRatio;
+        ctx.fillStyle = '#1d4ed8';
+        ctx.fillRect(vx + 1, vesselY + 1 + (innerH - fh), vesselW - 2, fh);
+        ctx.restore();
+      }
+
+      drawRoundedRect(ctx, vx, vesselY, vesselW, vesselH, 3);
+      ctx.strokeStyle = isOverflowing ? '#d97706' : '#334155';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      if (isOverflowing) {
+        ctx.fillStyle = '#d97706';
+        ctx.fillRect(vx + 2, vesselY - 2.5, vesselW - 4, 2.5);
+      }
+    }
+
+    // Concise tray label (e.g. "2×40m³" or "1×40m³") so meaning doesn't rely on color
+    ctx.fillStyle = highlighted ? '#1e3a8a' : '#1f242b';
+    ctx.font = '700 9px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(count === 2 ? '2×40 m³' : '1×40 m³', cx, y + h - 7.5);
+
+    ctx.restore();
+  }
+
+  private drawDropPreview(vp: ViewportTransform, state: NeighborhoodRenderState): void {
+    const activePreview =
+      state.dragState?.isDragging && state.dragState.hoverTargetRoofId
+        ? {
+            roofId: state.dragState.hoverTargetRoofId,
+            text: state.dragState.previewText,
+          }
+        : state.armedMove?.hoverTargetRoofId
+          ? {
+              roofId: state.armedMove.hoverTargetRoofId,
+              text: state.armedMove.previewText,
+            }
+          : null;
+
+    if (!activePreview || !activePreview.text) return;
+
+    const { ctx } = this;
+    const fp = this.dataset.footprints[activePreview.roofId];
+    const [rx, ry] = toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
+
+    ctx.save();
+    ctx.font = '700 11.5px system-ui, -apple-system, sans-serif';
+    const tw = ctx.measureText(activePreview.text).width + 18;
+    const th = 26;
+    const px = Math.max(12, Math.min(vp.width - tw - 12, rx - tw / 2));
+    const py = Math.max(66, ry - 48);
+
+    drawRoundedRect(ctx, px, py, tw, th, 5);
+    ctx.fillStyle = '#1e3a8a';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(activePreview.text, px + tw / 2, py + th / 2 + 0.5);
+    ctx.restore();
+  }
+
+  private drawMapFurniture(vp: ViewportTransform): void {
     const { ctx } = this;
     ctx.save();
-    ctx.strokeStyle = 'rgba(31, 36, 43, 0.065)';
-    ctx.lineWidth = 1;
 
-    const stepMeters = 100;
-    const minGX = Math.floor((this.dataset.boundsMeters.minX - 150) / stepMeters) * stepMeters;
-    const maxGX = Math.ceil((this.dataset.boundsMeters.maxX + 150) / stepMeters) * stepMeters;
-    const minGY = Math.floor((this.dataset.boundsMeters.minY - 150) / stepMeters) * stepMeters;
-    const maxGY = Math.ceil((this.dataset.boundsMeters.maxY + 150) / stepMeters) * stepMeters;
-
-    for (let gx = minGX; gx <= maxGX; gx += stepMeters) {
-      const [cx] = toCanvasPoint([gx, 0], vp);
-      if (cx >= 0 && cx <= vp.width) {
-        ctx.beginPath();
-        ctx.moveTo(cx, 0);
-        ctx.lineTo(cx, vp.height);
-        ctx.stroke();
-      }
-    }
-    for (let gy = minGY; gy <= maxGY; gy += stepMeters) {
-      const [, cy] = toCanvasPoint([0, gy], vp);
-      if (cy >= 0 && cy <= vp.height) {
-        ctx.beginPath();
-        ctx.moveTo(0, cy);
-        ctx.lineTo(vp.width, cy);
-        ctx.stroke();
-      }
-    }
-
-    // 100 m scale bar bottom-left
+    // 100 m scale bar bottom-left (above bottom scrubber bar)
     const barPx = 100 * vp.scale;
-    const barX = 14;
-    const barY = vp.height - 14;
-    ctx.strokeStyle = '#6b7280';
-    ctx.lineWidth = 1.5;
+    const barX = 18;
+    const barY = vp.height - 64;
+    ctx.strokeStyle = '#4b5563';
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.moveTo(barX, barY - 4);
     ctx.lineTo(barX, barY);
@@ -315,17 +987,17 @@ export class FootprintMapCanvas {
     ctx.lineTo(barX + barPx, barY - 4);
     ctx.stroke();
 
-    ctx.fillStyle = '#4b5563';
-    ctx.font = '600 10.5px system-ui, -apple-system, sans-serif';
+    ctx.fillStyle = '#374151';
+    ctx.font = '700 10.5px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
-    ctx.fillText('100 m', barX, barY - 5);
+    ctx.fillText('100 m · Tilted site view', barX, barY - 6);
 
-    // North indicator top-right
-    const nx = vp.width - 20;
-    const ny = 24;
-    ctx.strokeStyle = '#6b7280';
-    ctx.lineWidth = 1.4;
+    // North compass top-left (below floating header)
+    const nx = 26;
+    const ny = 84;
+    ctx.strokeStyle = '#4b5563';
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(nx, ny + 7);
     ctx.lineTo(nx, ny - 7);
@@ -333,7 +1005,7 @@ export class FootprintMapCanvas {
     ctx.moveTo(nx, ny - 7);
     ctx.lineTo(nx + 3.5, ny - 2);
     ctx.stroke();
-    ctx.fillStyle = '#4b5563';
+    ctx.fillStyle = '#374151';
     ctx.font = '700 10px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
@@ -341,424 +1013,6 @@ export class FootprintMapCanvas {
 
     ctx.restore();
   }
-
-  private drawFootprints(vp: ViewportTransform, state: MapRenderState): void {
-    const { ctx } = this;
-
-    for (const roofId of ROOF_ORDER) {
-      const fp = this.dataset.footprints[roofId];
-      const evalRoof = state.layout.roofs[roofId];
-      const isSelected = state.selectedRoofId === roofId;
-      const isHovered = state.hoveredRoofId === roofId;
-      const hasTanks = state.hasValidPlan && !state.hideTanks && evalRoof.tankCount > 0;
-      const isExcluded = !evalRoof.available;
-
-      ctx.save();
-      ctx.beginPath();
-      for (const ring of fp.ringsMeters) {
-        ring.forEach((pt, idx) => {
-          const [cx, cy] = toCanvasPoint(pt, vp);
-          if (idx === 0) ctx.moveTo(cx, cy);
-          else ctx.lineTo(cx, cy);
-        });
-        ctx.closePath();
-      }
-
-      if (isExcluded) {
-        ctx.fillStyle = isSelected ? '#e8e4da' : '#ebe7de';
-      } else if (isSelected) {
-        ctx.fillStyle = '#dbe7f6';
-      } else if (hasTanks) {
-        ctx.fillStyle = '#dce3ec';
-      } else {
-        ctx.fillStyle = '#dfd9cd';
-      }
-      ctx.fill();
-
-      // Diagonal hatching for excluded / unavailable sites
-      if (isExcluded) {
-        ctx.save();
-        ctx.clip();
-        ctx.strokeStyle = 'rgba(107, 114, 128, 0.34)';
-        ctx.lineWidth = 1;
-        const b = fp.boundsMeters;
-        const [minX, maxY] = toCanvasPoint([b.minX, b.maxY], vp);
-        const [maxX, minY] = toCanvasPoint([b.maxX, b.minY], vp);
-        const span = maxX - minX + (minY - maxY);
-        for (let offset = -span; offset <= span; offset += 8) {
-          ctx.beginPath();
-          ctx.moveTo(minX + offset, maxY);
-          ctx.lineTo(minX + offset - (minY - maxY), minY);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-
-      ctx.lineJoin = 'round';
-      if (isExcluded) {
-        ctx.setLineDash([4, 3]);
-        ctx.strokeStyle = isSelected ? '#1f2937' : '#9ca3af';
-        ctx.lineWidth = isSelected ? 2 : 1.4;
-      } else if (isSelected) {
-        ctx.strokeStyle = '#1d4ed8';
-        ctx.lineWidth = 2.4;
-      } else if (isHovered) {
-        ctx.strokeStyle = '#374151';
-        ctx.lineWidth = 2;
-      } else if (hasTanks) {
-        ctx.strokeStyle = '#1e3a5f';
-        ctx.lineWidth = 1.6;
-      } else {
-        ctx.strokeStyle = '#78716c';
-        ctx.lineWidth = 1.3;
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  /**
-   * Draws distinct local amber bypass indicators along roof edges whenever
-   * unconnectable/unconnected roof runoff leaves a building.
-   */
-  private drawBypassEffects(vp: ViewportTransform, state: MapRenderState): void {
-    const { ctx } = this;
-    const phase = (state.animClockMs % 1200) / 1200;
-
-    for (const roofId of ROOF_ORDER) {
-      const evalRoof = state.layout.roofs[roofId];
-      if (evalRoof.bypassM3 <= 0.05) continue;
-
-      const fp = this.dataset.footprints[roofId];
-      const ring = fp.ringsMeters[0];
-      if (!ring || ring.length < 3) continue;
-
-      const centroid = toCanvasPoint(fp.centroidMeters, vp);
-      const intensity = Math.min(1, evalRoof.bypassM3 / 120);
-
-      ctx.save();
-      // Subtle local amber edge highlight on the roof itself
-      ctx.beginPath();
-      ring.forEach((pt, idx) => {
-        const [cx, cy] = toCanvasPoint(pt, vp);
-        if (idx === 0) ctx.moveTo(cx, cy);
-        else ctx.lineTo(cx, cy);
-      });
-      ctx.closePath();
-      ctx.strokeStyle = `rgba(217, 119, 6, ${0.28 + 0.35 * intensity})`;
-      ctx.lineWidth = 2.4;
-      ctx.setLineDash([5, 5]);
-      ctx.stroke();
-
-      // Local bypass runoff ticks outward from 4 evenly-spaced roof perimeter vertices
-      ctx.setLineDash([]);
-      ctx.strokeStyle = `rgba(180, 83, 9, ${0.55 + 0.35 * intensity})`;
-      ctx.lineWidth = 1.6;
-      const step = Math.max(1, Math.floor((ring.length - 1) / 4));
-      for (let i = 0; i < ring.length - 1; i += step) {
-        const [vx, vy] = toCanvasPoint(ring[i], vp);
-        const dx = vx - centroid[0];
-        const dy = vy - centroid[1];
-        const dist = Math.hypot(dx, dy) || 1;
-        const ux = dx / dist;
-        const uy = dy / dist;
-        const drift = state.isPlayingStorm ? phase * 5 : 2;
-        const startOffset = 2 + drift;
-        const tickLen = 5 + 3 * intensity;
-
-        ctx.beginPath();
-        ctx.moveTo(vx + ux * startOffset, vy + uy * startOffset);
-        ctx.lineTo(vx + ux * (startOffset + tickLen), vy + uy * (startOffset + tickLen));
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  /**
-   * Draws visibly schematic double-line connectors from roofs to their assigned
-   * tanks, with animated deep-blue flow dashes when connected water moves to storage.
-   */
-  private drawSchematicConnectors(vp: ViewportTransform, state: MapRenderState): void {
-    if (state.tankMoveTransition && state.tankMoveTransition.progress < 1) {
-      return;
-    }
-
-    const { ctx } = this;
-    const flowOffset = -((state.animClockMs * 0.03) % 16);
-
-    for (const roofId of ROOF_ORDER) {
-      const evalRoof = state.layout.roofs[roofId];
-      if (evalRoof.tankCount === 0) continue;
-
-      const roofCenter = toCanvasPoint(this.dataset.footprints[roofId].centroidMeters, vp);
-      const clusterCenter = getTankClusterCenter(this.dataset, roofId, vp);
-
-      const dx = clusterCenter[0] - roofCenter[0];
-      const dy = clusterCenter[1] - roofCenter[1];
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const halfChannel = 2.4;
-
-      ctx.save();
-      // Outer schematic channel rails
-      ctx.strokeStyle = '#64748b';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(roofCenter[0] + nx * halfChannel, roofCenter[1] + ny * halfChannel);
-      ctx.lineTo(clusterCenter[0] + nx * halfChannel, clusterCenter[1] + ny * halfChannel);
-      ctx.moveTo(roofCenter[0] - nx * halfChannel, roofCenter[1] - ny * halfChannel);
-      ctx.lineTo(clusterCenter[0] - nx * halfChannel, clusterCenter[1] - ny * halfChannel);
-      ctx.stroke();
-
-      // Connected water stream inside the schematic connector
-      if (evalRoof.connectedRunoffM3 > 0.05) {
-        ctx.strokeStyle = '#1d4ed8';
-        ctx.lineWidth = 2.4;
-        ctx.setLineDash([7, 6]);
-        ctx.lineDashOffset = state.isPlayingStorm ? flowOffset : 0;
-        ctx.beginPath();
-        ctx.moveTo(roofCenter[0], roofCenter[1]);
-        ctx.lineTo(clusterCenter[0], clusterCenter[1]);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  private drawRoofLabels(vp: ViewportTransform, state: MapRenderState): void {
-    const { ctx } = this;
-
-    for (const roofId of ROOF_ORDER) {
-      const fp = this.dataset.footprints[roofId];
-      const [cx, cy] = toCanvasPoint(fp.centroidMeters, vp);
-      const evalRoof = state.layout.roofs[roofId];
-      const isSelected = state.selectedRoofId === roofId;
-      const isExcluded = !evalRoof.available;
-
-      ctx.save();
-      const radius = 12.5;
-      ctx.beginPath();
-      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-
-      if (isExcluded) {
-        ctx.fillStyle = isSelected ? '#4b5563' : '#f3f4f6';
-        ctx.fill();
-        ctx.lineWidth = 1.5;
-        ctx.strokeStyle = '#6b7280';
-        ctx.stroke();
-        ctx.fillStyle = isSelected ? '#ffffff' : '#6b7280';
-      } else {
-        ctx.fillStyle = isSelected ? '#1d4ed8' : '#ffffff';
-        ctx.fill();
-        ctx.lineWidth = isSelected ? 2 : 1.5;
-        ctx.strokeStyle = isSelected ? '#1e3a8a' : '#374151';
-        ctx.stroke();
-        ctx.fillStyle = isSelected ? '#ffffff' : '#1f242b';
-      }
-
-      ctx.font = '700 13px system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(roofId, cx, cy + 0.5);
-
-      if (isExcluded) {
-        const tag = 'Excluded';
-        ctx.font = '700 9.5px system-ui, -apple-system, sans-serif';
-        const tagW = ctx.measureText(tag).width + 8;
-        const tx = cx - tagW / 2;
-        const ty = cy + radius + 3;
-        drawRoundedRect(ctx, tx, ty, tagW, 15, 3);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-        ctx.strokeStyle = '#9ca3af';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = '#4b5563';
-        ctx.fillText(tag, cx, ty + 8);
-      }
-
-      ctx.restore();
-    }
-  }
-
-  private drawTanks(vp: ViewportTransform, state: MapRenderState): void {
-    const transition = state.tankMoveTransition;
-
-    if (transition && transition.progress < 1) {
-      const t = easeOutCubic(transition.progress);
-      const fromSlots = getTankSlotsForAssignment(this.dataset, transition.from, vp);
-      const toSlots = getTankSlotsForAssignment(this.dataset, transition.to, vp);
-
-      for (let i = 0; i < 3; i++) {
-        const a = fromSlots[i].center;
-        const b = toSlots[i].center;
-        const arcLift = Math.sin(Math.PI * t) * 16;
-        const x = a[0] + (b[0] - a[0]) * t;
-        const y = a[1] + (b[1] - a[1]) * t - arcLift;
-
-        const destRoof = state.layout.roofs[toSlots[i].roofId];
-        const fillRatio = destRoof ? destRoof.fillRatio : 0;
-        const isOverflowing = destRoof ? destRoof.overflowM3 > 0.01 : false;
-
-        this.drawSingleTankIcon(x, y, fillRatio, isOverflowing, true, state.animClockMs);
-      }
-      return;
-    }
-
-    for (const roofId of ROOF_ORDER) {
-      const evalRoof = state.layout.roofs[roofId];
-      if (evalRoof.tankCount === 0) continue;
-
-      const clusterCenter = getTankClusterCenter(this.dataset, roofId, vp);
-      const spacing = 28;
-      const startX =
-        evalRoof.tankCount === 2 ? clusterCenter[0] - spacing / 2 : clusterCenter[0];
-
-      for (let i = 0; i < evalRoof.tankCount; i++) {
-        this.drawSingleTankIcon(
-          startX + i * spacing,
-          clusterCenter[1],
-          evalRoof.fillRatio,
-          evalRoof.overflowM3 > 0.05,
-          false,
-          state.animClockMs,
-        );
-      }
-
-      this.drawTankClusterCaption(
-        clusterCenter[0],
-        clusterCenter[1] + TANK_CLUSTER_OFFSETS[roofId].captionOffsetY,
-        evalRoof,
-      );
-    }
-  }
-
-  private drawSingleTankIcon(
-    cx: number,
-    cy: number,
-    fillRatio: number,
-    isOverflowing: boolean,
-    isMoving: boolean,
-    animClockMs: number,
-  ): void {
-    const { ctx } = this;
-    const tankW = 22;
-    const tankH = 36;
-    const x = cx - tankW / 2;
-    const y = cy - tankH / 2;
-    const clampedFill = Math.max(0, Math.min(1, fillRatio));
-
-    ctx.save();
-
-    // Tank body background
-    drawRoundedRect(ctx, x, y, tankW, tankH, 4);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-
-    // Clip interior for deep-blue stored water level
-    ctx.save();
-    drawRoundedRect(ctx, x + 1.5, y + 1.5, tankW - 3, tankH - 3, 3);
-    ctx.clip();
-
-    if (clampedFill > 0) {
-      const innerH = tankH - 3;
-      const fillH = innerH * clampedFill;
-      const fillY = y + 1.5 + (innerH - fillH);
-
-      ctx.fillStyle = '#1d4ed8';
-      ctx.fillRect(x + 1.5, fillY, tankW - 3, fillH);
-
-      // Clean dark-navy water line
-      ctx.fillStyle = '#1e3a8a';
-      ctx.fillRect(x + 1.5, fillY, tankW - 3, 1.5);
-    }
-
-    ctx.restore();
-
-    // Tank crisp outline
-    drawRoundedRect(ctx, x, y, tankW, tankH, 4);
-    ctx.lineWidth = isMoving ? 2.2 : 1.6;
-    ctx.strokeStyle = isOverflowing
-      ? '#b45309'
-      : isMoving
-        ? '#1d4ed8'
-        : '#334155';
-    ctx.stroke();
-
-    // Distinct local overflow spill effect at the rim of a full overflowing tank
-    if (isOverflowing) {
-      const bob = Math.sin(animClockMs * 0.01) * 1.5;
-      ctx.fillStyle = '#d97706';
-      ctx.fillRect(x + 3, y - 3, tankW - 6, 3);
-
-      // Left & right spill arcs staying local to the tank rim
-      ctx.strokeStyle = '#d97706';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(x + 1, y + 1);
-      ctx.quadraticCurveTo(x - 4, y + 4, x - 4, y + 10 + bob);
-      ctx.moveTo(x + tankW - 1, y + 1);
-      ctx.quadraticCurveTo(x + tankW + 4, y + 4, x + tankW + 4, y + 10 - bob);
-      ctx.stroke();
-    }
-
-    ctx.restore();
-  }
-
-  private drawTankClusterCaption(
-    cx: number,
-    y: number,
-    evalRoof: RoofEvaluation,
-  ): void {
-    const { ctx } = this;
-    const text = `${evalRoof.capturedM3.toFixed(1)}/${evalRoof.capacityM3.toFixed(0)} m³`;
-    ctx.save();
-    ctx.font = '700 11px system-ui, -apple-system, sans-serif';
-    const textW = ctx.measureText(text).width;
-    const pillW = textW + 10;
-    const pillH = 19;
-    const px = Math.max(4, Math.min(this.cssWidth - pillW - 4, cx - pillW / 2));
-    const py = Math.max(4, Math.min(this.cssHeight - pillH - 4, y - pillH / 2));
-
-    drawRoundedRect(ctx, px, py, pillW, pillH, 4);
-    ctx.fillStyle = '#ffffff';
-    ctx.fill();
-    ctx.strokeStyle =
-      evalRoof.overflowM3 > 0.05
-        ? '#d97706'
-        : evalRoof.capturedM3 > 0.05
-          ? '#1d4ed8'
-          : '#9ca3af';
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
-
-    ctx.fillStyle =
-      evalRoof.overflowM3 > 0.05
-        ? '#92400e'
-        : evalRoof.capturedM3 > 0.05
-          ? '#1e3a8a'
-          : '#374151';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, px + pillW / 2, py + pillH / 2 + 0.5);
-    ctx.restore();
-  }
-
-  private drawRainParticles(animClockMs: number): void {
-    const { ctx } = this;
-    ctx.save();
-    ctx.strokeStyle = 'rgba(29, 78, 216, 0.22)';
-    ctx.lineWidth = 1.1;
-    for (const streak of RAIN_STREAKS) {
-      const y = ((streak.yFrac * this.cssHeight + animClockMs * streak.speed) % (this.cssHeight + 20)) - 10;
-      const x = ((streak.xFrac * this.cssWidth - animClockMs * streak.speed * 0.22) % this.cssWidth + this.cssWidth) % this.cssWidth;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x - streak.len * 0.22, y + streak.len);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
 }
+
+export { formatLayoutLabel };
