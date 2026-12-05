@@ -72,6 +72,7 @@ interface AppState {
   selectedOutletId: DrainagePointId;
   selection: InspectorSelection;
   hoveredRoofId: RoofId | null;
+  hoverTooltip: { readonly canvasSide: 'left' | 'right'; readonly x: number; readonly y: number; readonly text: string } | null;
   dragState: DragState | null;
   armedMove: ArmedMoveState | null;
   tankMoveTransition: TankMoveTransition | null;
@@ -131,6 +132,7 @@ export class CatchmentShiftApp {
       selectedOutletId: 'CB-61879',
       selection: null,
       hoveredRoofId: null,
+      hoverTooltip: null,
       dragState: null,
       armedMove: null,
       tankMoveTransition: null,
@@ -316,11 +318,29 @@ export class CatchmentShiftApp {
       }
 
       const hoverRoof = hit?.kind === 'roof' ? hit.roofId : null;
-      if (hoverRoof !== this.state.hoveredRoofId) {
+      const tip = this.buildHoverTooltip(
+        isInteractivePlanCanvas ? 'right' : 'left',
+        coords.x,
+        coords.y,
+        hit,
+      );
+      const tipChanged =
+        tip?.text !== this.state.hoverTooltip?.text ||
+        tip?.canvasSide !== this.state.hoverTooltip?.canvasSide;
+      if (hoverRoof !== this.state.hoveredRoofId || tipChanged || (tip && this.state.hoverTooltip)) {
         this.state.hoveredRoofId = hoverRoof;
+        this.state.hoverTooltip = tip;
         this.renderMaps();
       }
       canvasEl.style.cursor = hit?.kind === 'tank' ? 'grab' : hit ? 'pointer' : 'default';
+    });
+
+    canvasEl.addEventListener('mouseleave', () => {
+      if (this.state.hoverTooltip || this.state.hoveredRoofId) {
+        this.state.hoverTooltip = null;
+        this.state.hoveredRoofId = null;
+        this.renderMaps();
+      }
     });
 
     canvasEl.addEventListener('pointerup', (e) => {
@@ -454,6 +474,82 @@ export class CatchmentShiftApp {
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
+  }
+
+  private buildHoverTooltip(
+    canvasSide: 'left' | 'right',
+    x: number,
+    y: number,
+    hit: MapClickHit,
+  ): { readonly canvasSide: 'left' | 'right'; readonly x: number; readonly y: number; readonly text: string } | null {
+    if (!hit) return null;
+    const active = this.getCurrentActivePlans();
+    const ds =
+      this.state.step === 'trace'
+        ? {
+            ...RAINFALL_DATASETS.two_storm_teaching,
+            steps: [{ index: 0, label: `${this.state.traceRainfallMm} mm`, phase: 'storm1' as const, rainfallMm: this.state.traceRainfallMm, dryDays: 0 }],
+          }
+        : RAINFALL_DATASETS[active.datasetId];
+    const plan = canvasSide === 'left' ? active.leftPlan : active.rightPlan;
+    const sim = simulateNetwork(this.state.sites, plan, ds, this.state.gardenAvailable);
+    const stepIdx =
+      this.state.step === 'replay'
+        ? Math.min(this.state.replayStepIndex, ds.steps.length - 1)
+        : ds.steps.length - 1;
+    const step = sim.steps[stepIdx];
+
+    if (hit.kind === 'roof') {
+      const site = this.state.sites[hit.roofId];
+      const fp = this.geometry.footprints[hit.roofId];
+      const snap = step.sites[hit.roofId];
+      const storageTxt =
+        snap.capacityM3 > 0
+          ? ` · ${snap.endStoredM3.toFixed(0)}/${snap.capacityM3} m³ stored`
+          : '';
+      return {
+        canvasSide,
+        x,
+        y,
+        text: `Roof ${hit.roofId} · ${site.areaM2.toLocaleString()} m² (~${fp.schematicHeightM.toFixed(1)} m)${storageTxt}`,
+      };
+    }
+    if (hit.kind === 'outlet') {
+      const vol = hit.outletId === 'CB-61879' ? step.southBasinVolumeM3 : step.northOutletVolumeM3;
+      const name =
+        hit.outletId === 'CB-61879'
+          ? 'Mapped Catch Basin CB-61879 (206.3 m)'
+          : 'Modeled Block Outlet O-NE (202.1 m)';
+      return { canvasSide, x, y, text: `${name} · ${vol.toFixed(1)} m³ reaching drain` };
+    }
+    if (hit.kind === 'garden') {
+      const g = step.garden;
+      return {
+        canvasSide,
+        x,
+        y,
+        text: g.installed
+          ? `Rain Garden G1 · ${g.endStoredM3.toFixed(1)}/${g.capacityM3} m³ stored · ${g.infiltratedNowM3.toFixed(1)} m³ soaked in`
+          : 'Rain Garden Candidate Site G1 (180 m² · $32k est.)',
+      };
+    }
+    if (hit.kind === 'paved') {
+      return {
+        canvasSide,
+        x,
+        y,
+        text: `Paved Lot P1 · 6,400 m² · ${step.pavedGeneratedM3.toFixed(1)} m³ runoff`,
+      };
+    }
+    if (hit.kind === 'route') {
+      return {
+        canvasSide,
+        x,
+        y,
+        text: `${hit.route.fromLabel} → ${hit.route.toLabel}: ${hit.route.volumeM3.toFixed(1)} m³`,
+      };
+    }
+    return null;
   }
 
   private getDraggableAssignmentFor(isRightCanvas: boolean): TankAssignment | null {
@@ -799,7 +895,7 @@ export class CatchmentShiftApp {
             <span>$${(this.state.budgetUsd / 1000).toFixed(0)}k</span>
           </label>
           <span class="pill-stat ${budgetLeft < 0 ? 'pill-stat--warn' : ''}">
-            Est. upfront: <strong>$${(curSim.upfrontEstimateUsd / 1000).toFixed(0)}k</strong> · Left: <strong>$${(budgetLeft / 1000).toFixed(0)}k</strong> · O&amp;M ~$${curSim.annualOmEstimateUsd.toLocaleString()}/yr
+            Est. upfront: <strong>$${(curSim.upfrontEstimateUsd / 1000).toFixed(0)}k</strong> · Left: <strong>$${(budgetLeft / 1000).toFixed(0)}k</strong> · Upkeep ~$${curSim.annualOmEstimateUsd.toLocaleString()}/yr
           </span>
         </div>
         <div class="toolbar-group">
@@ -926,38 +1022,36 @@ export class CatchmentShiftApp {
       this.leftHeadEl.innerHTML = `
         <span class="map-card-title">${active.leftLabel}</span>
         <div class="map-card-metrics">
-          <span>S1: <strong>${leftSim.storm1CaptureM3.toFixed(1)}</strong></span>
-          <span>Gap reused: <strong>${leftSim.dryGapReusedM3.toFixed(1)}</strong></span>
-          <span>S2: <strong>${leftSim.storm2CaptureM3.toFixed(1)}</strong></span>
+          <span>Storm 1: <strong>${leftSim.storm1CaptureM3.toFixed(0)}</strong> → Reused: <strong>${leftSim.dryGapReusedM3.toFixed(0)}</strong> → Storm 2: <strong>${leftSim.storm2CaptureM3.toFixed(0)}</strong></span>
           <span class="metric-blue">Total: ${leftSim.totalCapturedOnceM3.toFixed(1)} m³</span>
         </div>
       `;
       this.rightHeadEl.innerHTML = `
         <span class="map-card-title">${active.rightLabel}</span>
         <div class="map-card-metrics">
-          <span>S1: <strong>${rightSim.storm1CaptureM3.toFixed(1)}</strong></span>
-          <span>Gap reused: <strong>${rightSim.dryGapReusedM3.toFixed(1)}</strong></span>
-          <span>S2: <strong>${rightSim.storm2CaptureM3.toFixed(1)}</strong></span>
+          <span>Storm 1: <strong>${rightSim.storm1CaptureM3.toFixed(0)}</strong> → Reused: <strong>${rightSim.dryGapReusedM3.toFixed(0)}</strong> → Storm 2: <strong>${rightSim.storm2CaptureM3.toFixed(0)}</strong></span>
           <span class="metric-blue">Total: ${rightSim.totalCapturedOnceM3.toFixed(1)} m³</span>
         </div>
       `;
       return;
     }
 
+    const baseOut = Math.max(0.01, leftStep.cumulativeOutletM3);
+    const rightSavedPct = Math.round(((baseOut - rightStep.cumulativeOutletM3) / baseOut) * 100);
+    const pctTag = rightSavedPct > 0 ? ` (−${rightSavedPct}% to drain)` : '';
+
     this.leftHeadEl.innerHTML = `
       <span class="map-card-title">${active.leftLabel}</span>
       <div class="map-card-metrics">
-        <span class="metric-blue">Captured: ${leftStep.cumulativeCapturedOnceM3.toFixed(1)} m³</span>
-        <span>Reused: ${leftStep.cumulativeReusedM3.toFixed(1)} · Infil: ${leftStep.cumulativeInfiltratedM3.toFixed(1)}</span>
-        <span class="metric-amber">Outlet: ${leftStep.cumulativeOutletM3.toFixed(1)} m³</span>
+        <span class="metric-blue">${leftStep.cumulativeCapturedOnceM3.toFixed(1)} m³ kept out</span>
+        <span class="metric-amber">${leftStep.cumulativeOutletM3.toFixed(1)} m³ to drain</span>
       </div>
     `;
     this.rightHeadEl.innerHTML = `
       <span class="map-card-title">${active.rightLabel}</span>
       <div class="map-card-metrics">
-        <span class="metric-blue">Captured: ${rightStep.cumulativeCapturedOnceM3.toFixed(1)} m³</span>
-        <span>Reused: ${rightStep.cumulativeReusedM3.toFixed(1)} · Infil: ${rightStep.cumulativeInfiltratedM3.toFixed(1)}</span>
-        <span class="metric-amber">Outlet: ${rightStep.cumulativeOutletM3.toFixed(1)} m³</span>
+        <span class="metric-blue">${rightStep.cumulativeCapturedOnceM3.toFixed(1)} m³ kept out${pctTag}</span>
+        <span class="metric-amber">${rightStep.cumulativeOutletM3.toFixed(1)} m³ to drain</span>
       </div>
     `;
   }
@@ -1115,9 +1209,9 @@ export class CatchmentShiftApp {
             <div style="width:${ovfW.toFixed(1)}%;background:var(--amber-dark)"></div>
           </div>
           <div class="flow-legend">
-            <span>Captured <strong>${snap.capturedNowM3.toFixed(2)} m³</strong></span>
-            <span>Bypass <strong>${snap.bypassM3.toFixed(2)} m³</strong></span>
-            <span>Overflow <strong>${snap.overflowNowM3.toFixed(2)} m³</strong></span>
+            <span>Stored: <strong>${snap.capturedNowM3.toFixed(1)} m³</strong></span>
+            <span>Unconnected (Bypass): <strong>${snap.bypassM3.toFixed(1)} m³</strong></span>
+            <span>Tank full (Overflow): <strong>${snap.overflowNowM3.toFixed(1)} m³</strong></span>
           </div>
           <div class="flow-legend">
             <span>Stored: <strong>${snap.endStoredM3.toFixed(1)} / ${snap.capacityM3} m³</strong></span>
@@ -1255,11 +1349,19 @@ export class CatchmentShiftApp {
       { label: 'Your plan', sim: simulateNetwork(this.state.sites, activePlans.rightPlan, ds, this.state.gardenAvailable) },
     ];
 
+    const noRetrofitSim = entries[0].sim;
+    const baseTotalOut = Math.max(0.01, noRetrofitSim.totalOutletM3);
     const minOutlet = Math.min(...entries.map((e) => e.sim.totalOutletM3));
     const chipsHtml = entries
       .map((e) => {
         const isBest = Math.abs(e.sim.totalOutletM3 - minOutlet) < 0.05;
-        return `<span class="lb-item ${isBest ? 'lb-item--best' : ''}">${e.label}: <strong>${e.sim.totalOutletM3.toFixed(1)} m³</strong> out · ${e.sim.totalReusedM3.toFixed(1)} reused · ${e.sim.totalInfiltratedM3.toFixed(1)} infil</span>`;
+        const keptOut = Math.max(0, noRetrofitSim.totalOutletM3 - e.sim.totalOutletM3);
+        const pct = Math.round((keptOut / baseTotalOut) * 100);
+        const statText =
+          e.label === 'No retrofit'
+            ? `${e.sim.totalOutletM3.toFixed(0)} m³ to drain`
+            : `${keptOut.toFixed(0)} m³ kept out (−${pct}%)`;
+        return `<span class="lb-item ${isBest ? 'lb-item--best' : ''}">${e.label}: <strong>${statText}</strong></span>`;
       })
       .join('');
 
@@ -1325,6 +1427,7 @@ export class CatchmentShiftApp {
       selectedPaved: this.state.selection?.kind === 'paved',
       selectedGarden: this.state.selection?.kind === 'garden',
       hoveredRoofId: this.state.hoveredRoofId,
+      hoverTooltip: this.state.hoverTooltip?.canvasSide === 'left' ? this.state.hoverTooltip : null,
       dimNonContributing: this.state.step === 'trace',
       showFillBars: this.state.step !== 'trace',
       showRoutes: this.state.step === 'trace' || this.state.step === 'replay',
@@ -1348,6 +1451,7 @@ export class CatchmentShiftApp {
         selectedPaved: this.state.selection?.kind === 'paved',
         selectedGarden: this.state.selection?.kind === 'garden',
         hoveredRoofId: this.state.hoveredRoofId,
+        hoverTooltip: this.state.hoverTooltip?.canvasSide === 'right' ? this.state.hoverTooltip : null,
         dimNonContributing: false,
         showFillBars: true,
         showRoutes: this.state.step === 'replay',

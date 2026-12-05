@@ -10,7 +10,6 @@ import {
   type TankRole,
 } from '../model/catchment';
 import {
-  CONTROL_CATALOG,
   type DrainagePointId,
   type EvidenceType,
   type RetrofitPlan,
@@ -60,6 +59,7 @@ export interface DrainageMapRenderState {
   readonly selectedPaved: boolean;
   readonly selectedGarden: boolean;
   readonly hoveredRoofId: RoofId | null;
+  readonly hoverTooltip?: { readonly x: number; readonly y: number; readonly text: string } | null;
   readonly dimNonContributing: boolean;
   readonly showFillBars: boolean;
   readonly showRoutes: boolean;
@@ -337,6 +337,7 @@ export class DrainageNeighborhoodCanvas {
       this.drawDraggableTrays(vp, state);
     }
     this.drawDropPreview(vp, state);
+    this.drawHoverTooltip(state);
     this.drawMapFurniture(vp);
   }
 
@@ -416,6 +417,7 @@ export class DrainageNeighborhoodCanvas {
         !name ||
         name === 'PRIVATE RD' ||
         name === 'PROPOSED COLLECTOR' ||
+        name === 'AIRPORT RD' ||
         name.includes('DRIVEWAY') ||
         labeled.has(name)
       ) {
@@ -455,10 +457,10 @@ export class DrainageNeighborhoodCanvas {
       ctx.rotate(best.angle);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.strokeStyle = 'rgba(248, 246, 240, 0.92)';
+      ctx.strokeStyle = 'rgba(248, 246, 240, 0.85)';
       ctx.lineWidth = 3;
       ctx.strokeText(name, 0, 0);
-      ctx.fillStyle = '#6b675e';
+      ctx.fillStyle = 'rgba(95, 91, 82, 0.62)';
       ctx.fillText(name, 0, 0);
       ctx.restore();
     }
@@ -555,11 +557,11 @@ export class DrainageNeighborhoodCanvas {
 
     const [px, py] = toGroundPoint(bd.pavedLotCenterMeters, vp);
     ctx.save();
-    ctx.font = '700 10px system-ui, -apple-system, sans-serif';
+    ctx.font = '700 9.5px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#374151';
-    ctx.fillText('P1 Paved Lot', px, py);
+    ctx.fillStyle = '#4b5563';
+    ctx.fillText('P1 Lot', px, py);
     ctx.restore();
 
     // Rain Garden G1
@@ -588,10 +590,10 @@ export class DrainageNeighborhoodCanvas {
 
     const [gx, gy] = toGroundPoint(bd.gardenZoneCenterMeters, vp);
     ctx.save();
-    const gLabel = gardenInstalled ? 'G1 Rain Garden' : 'G1 Garden site';
+    const gLabel = gardenInstalled ? 'G1 Garden' : 'G1';
     ctx.font = '700 9.5px system-ui, -apple-system, sans-serif';
     const gw = ctx.measureText(gLabel).width + 10;
-    drawRoundedRect(ctx, gx - gw / 2, gy + 11, gw, 15, 3);
+    drawRoundedRect(ctx, gx - gw / 2, gy + 10, gw, 15, 3);
     ctx.fillStyle = gardenInstalled ? '#166534' : 'rgba(255,255,255,0.94)';
     ctx.fill();
     ctx.strokeStyle = '#16a34a';
@@ -809,7 +811,7 @@ export class DrainageNeighborhoodCanvas {
       {
         id: 'CB-61879',
         pos: toGroundPoint(bd.southBasinCenterMeters, vp),
-        title: 'CB-61879',
+        title: 'Drain',
         elev: bd.southBasinElevM,
         vol: state.stepResult.southBasinVolumeM3,
         isMapped: true,
@@ -817,7 +819,7 @@ export class DrainageNeighborhoodCanvas {
       {
         id: 'OUTLET-NE',
         pos: toGroundPoint(bd.northOutletCenterMeters, vp),
-        title: 'Outlet O-NE',
+        title: 'Outlet',
         elev: bd.northOutletElevM,
         vol: state.stepResult.northOutletVolumeM3,
         isMapped: false,
@@ -898,31 +900,32 @@ export class DrainageNeighborhoodCanvas {
       ctx.textBaseline = 'middle';
       ctx.fillText(roofId, rx, ry + 0.5);
 
-      // Schematic height / exclusion tag
-      const tag = !isAvailable ? 'Excluded' : `~${fp.schematicHeightM.toFixed(1)}m`;
-      ctx.font = '600 9px system-ui, -apple-system, sans-serif';
-      const tw = ctx.measureText(tag).width + 8;
-      drawRoundedRect(ctx, rx - tw / 2, ry + 15, tw, 13, 3);
-      ctx.fillStyle = 'rgba(255,255,255,0.92)';
-      ctx.fill();
-      ctx.strokeStyle = !isAvailable ? '#9ca3af' : '#cfc9bc';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-      ctx.fillStyle = '#4b5563';
-      ctx.fillText(tag, rx, ry + 22);
+      // Show subtle Excluded tag only when unavailable; schematic heights live in hover & inspector
+      if (!isAvailable) {
+        const tag = 'Excluded';
+        ctx.font = '600 9px system-ui, -apple-system, sans-serif';
+        const tw = ctx.measureText(tag).width + 8;
+        drawRoundedRect(ctx, rx - tw / 2, ry + 15, tw, 13, 3);
+        ctx.fillStyle = 'rgba(255,255,255,0.92)';
+        ctx.fill();
+        ctx.strokeStyle = '#9ca3af';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        ctx.fillStyle = '#4b5563';
+        ctx.fillText(tag, rx, ry + 22);
+      }
 
-      // Compact fill bar on roof when control is installed (if not using draggable tray)
+      // Compact fill bar on roof when control is installed (details appear on hover/click)
       const ctrlId = state.plan.controls[roofId];
       if (state.showFillBars && isAvailable && ctrlId !== 'none' && !state.draggableTanksAssignment) {
         const cap = Math.max(1, snap.capacityM3);
         const fill = Math.min(1, snap.endStoredM3 / cap);
         this.drawMiniFillBar(
           rx,
-          ry - 21,
+          ry - 20,
           fill,
           '#1d4ed8',
           snap.overflowNowM3 > 0.05,
-          `${CONTROL_CATALOG[ctrlId].shortLabel} · ${snap.endStoredM3.toFixed(0)}/${cap}`,
         );
       }
 
@@ -1094,6 +1097,28 @@ export class DrainageNeighborhoodCanvas {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(active.text, px + tw / 2, py + 12.5);
+    ctx.restore();
+  }
+
+  private drawHoverTooltip(state: DrainageMapRenderState): void {
+    const tip = state.hoverTooltip;
+    if (!tip || !tip.text) return;
+
+    const { ctx } = this;
+    ctx.save();
+    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    const tw = ctx.measureText(tip.text).width + 14;
+    const th = 22;
+    const px = Math.max(8, Math.min(this.cssWidth - tw - 8, tip.x + 12));
+    const py = Math.max(8, Math.min(this.cssHeight - th - 8, tip.y - 28));
+
+    drawRoundedRect(ctx, px, py, tw, th, 4);
+    ctx.fillStyle = 'rgba(31, 36, 43, 0.94)';
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tip.text, px + 7, py + th / 2 + 0.5);
     ctx.restore();
   }
 
