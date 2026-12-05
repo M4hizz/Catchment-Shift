@@ -366,6 +366,7 @@ export class IntroStage {
 
   private rafId: number | null = null;
   private startTime = 0;
+  private lastFrameMs = 0;
   private activeCaptionIndex = 0;
   private particles: Particle[] = [];
   private routes: RouteSegment[] = [];
@@ -404,6 +405,7 @@ export class IntroStage {
       this.renderFrame(DURATION_MS + 100, performance.now());
     } else {
       this.startTime = performance.now();
+      this.lastFrameMs = this.startTime;
       this.tick(this.startTime);
     }
   }
@@ -1112,7 +1114,8 @@ export class IntroStage {
     const isDryGap = elapsedMs >= 2750 && elapsedMs < 4200;
     const isPost6s = elapsedMs >= DURATION_MS;
 
-    const dt = 0.016;
+    const dt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000));
+    this.lastFrameMs = nowMs;
     ctx.save();
 
     for (const p of this.particles) {

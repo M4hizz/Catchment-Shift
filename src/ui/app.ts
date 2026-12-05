@@ -631,6 +631,13 @@ export class CatchmentShiftApp {
     canvasEl.addEventListener('pointerup', endPointer);
     canvasEl.addEventListener('pointercancel', endPointer);
     canvasEl.addEventListener('mouseleave', () => {
+      this.activePointers.clear();
+      this.lastPinchDist = null;
+      if (this.panOrigin && !this.state.dragState) {
+        this.panOrigin = null;
+        this.pointerDownPos = null;
+        canvasEl.style.cursor = 'default';
+      }
       if (this.state.hoverTooltip || this.state.hoveredRoofId) {
         this.state.hoverTooltip = null;
         this.state.hoveredRoofId = null;
@@ -718,8 +725,11 @@ export class CatchmentShiftApp {
     this.root.querySelectorAll<HTMLButtonElement>('.zoom-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const action = btn.dataset.zoom;
-        if (action === 'in') this.zoomAroundPoint(this.leftCanvasEl, 1.25);
-        else if (action === 'out') this.zoomAroundPoint(this.leftCanvasEl, 1 / 1.25);
+        const targetCanvas =
+          btn.closest('.canvas-wrap')?.querySelector<HTMLCanvasElement>('.map-canvas') ??
+          this.leftCanvasEl;
+        if (action === 'in') this.zoomAroundPoint(targetCanvas, 1.25);
+        else if (action === 'out') this.zoomAroundPoint(targetCanvas, 1 / 1.25);
         else {
           this.state.camera = { ...DEFAULT_CAMERA };
           this.renderMaps();
@@ -742,7 +752,11 @@ export class CatchmentShiftApp {
 
   private startRoutePulse(): void {
     const tick = () => {
-      if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches && (this.state.mode === 'trace' || this.state.isPlaying)) {
+      if (
+        !window.matchMedia('(prefers-reduced-motion: reduce)').matches &&
+        this.state.mode === 'trace' &&
+        !this.state.isPlaying
+      ) {
         this.renderMaps();
       }
       requestAnimationFrame(tick);
@@ -1445,11 +1459,11 @@ export class CatchmentShiftApp {
     this.optimizerTestedCount = 0;
     this.optimizerError = null;
     const requestId = this.optimizerRequestId;
-    this.updateUI();
+    this.updateOptimizerDrawerStatus();
     this.optimizerSkeletonTimer = window.setTimeout(() => {
       if (this.optimizerLoading && requestId === this.optimizerRequestId) {
         this.optimizerShowSkeleton = true;
-        this.renderUtilityDrawer();
+        this.updateOptimizerDrawerStatus();
       }
     }, 180);
 
@@ -1462,7 +1476,10 @@ export class CatchmentShiftApp {
         if (message.requestId !== this.optimizerRequestId) return;
         if (message.type === 'progress') {
           this.optimizerTestedCount = message.testedCount;
-          this.renderUtilityDrawer();
+          const countEl = this.utilityDrawerEl.querySelector('#optimizer-progress-count');
+          if (countEl) {
+            countEl.textContent = `${message.testedCount.toLocaleString()} plans tested`;
+          }
           return;
         }
         this.optimizerLoading = false;
@@ -1480,19 +1497,25 @@ export class CatchmentShiftApp {
           this.state.stepProgress = 0;
           this.state.pausedBeforeStorm2 = false;
           this.state.isPlaying = true;
-          this.updateUI();
+          this.renderHeroBar();
+          this.renderTimelineBar();
+          this.renderCardHeaders();
+          this.renderInspectorDrawer();
+          this.updateOptimizerDrawerStatus();
+          this.renderMaps();
           this.replayStartedAt = performance.now();
           this.replayStartProgress = 0;
           this.scheduleNextTick();
         } else {
-          this.renderUtilityDrawer();
+          this.updateOptimizerDrawerStatus();
         }
       };
       this.optimizerWorker.onerror = () => {
-        if (requestId !== this.optimizerRequestId) return;
+        if (!this.optimizerLoading) return;
         this.optimizerLoading = false;
+        this.optimizerShowSkeleton = false;
         this.optimizerError = 'Plan search failed. Check the selected budget and site constraints, then try again.';
-        this.renderUtilityDrawer();
+        this.updateOptimizerDrawerStatus();
       };
     }
 
@@ -1507,6 +1530,80 @@ export class CatchmentShiftApp {
     });
   }
 
+  private renderOptimizerStatusHtml(): string {
+    const winner = this.optimizerResult?.winner ?? null;
+    const placements = winner
+      ? ['A', 'B', 'C', 'D'].flatMap((roofId) => {
+          const control = winner.plan.controls[roofId as RoofId];
+          return control === 'none' ? [] : [`${roofId}: ${CONTROL_CATALOG[control].shortLabel}`];
+        }).concat(winner.plan.installRainGarden ? ['Rain Garden G1'] : [])
+      : [];
+    const reason = this.optimizerGoal === 'least_runoff'
+      ? 'Lowest modeled runoff to the outlet among feasible layouts; ties favor reuse, then lower cost.'
+      : this.optimizerGoal === 'most_reused'
+        ? 'Highest modeled reuse among feasible layouts; ties favor lower outlet runoff, then lower cost.'
+        : `Lowest upfront cost among layouts that reduce runoff reaching the drain by at least ${formatLitres(this.optimizerTargetM3)}.`;
+
+    return `
+      ${this.optimizerLoading ? `
+        <div class="optimizer-loading" aria-live="polite">
+          <strong>Testing retrofit layouts…</strong>
+          <span id="optimizer-progress-count">${this.optimizerTestedCount > 0 ? `${this.optimizerTestedCount.toLocaleString()} plans tested` : 'Evaluating the selected storm and available sites'}</span>
+          ${this.optimizerShowSkeleton ? `<div class="optimizer-skeleton-card" aria-hidden="true"><i></i><i></i><div><i></i><i></i><i></i></div></div>` : ''}
+        </div>` : ''}
+      ${this.optimizerError ? `<div class="optimizer-warning" role="alert">${this.optimizerError}</div>` : ''}
+      ${this.optimizerResult && !winner ? `<div class="optimizer-warning" role="status">No layout meets that target within the selected budget. The maximum modeled runoff reduction is ${formatLitres(this.optimizerResult.maximumRunoffReductionM3)}.</div>` : ''}
+      ${winner && this.optimizerResult ? `
+        <section class="optimizer-result" aria-live="polite">
+          <div class="optimizer-result-kicker">Best of the modeled options evaluated · ${this.optimizerResult.testedCount.toLocaleString()} plans</div>
+          <h3>${this.optimizerGoal === 'least_runoff' ? `${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)} less runoff reaching the drain` : this.optimizerGoal === 'most_reused' ? `${formatLitres(winner.totalReusedM3)} water reused` : `Target met: ${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)} less runoff reaching the drain`}</h3>
+          <div class="optimizer-metrics">
+            <div><span>Upfront cost</span><strong>$${winner.upfrontEstimateUsd.toLocaleString()}</strong></div>
+            <div><span>Runoff reduction</span><strong>${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)}</strong></div>
+            <div><span>Water reused</span><strong>${formatLitres(winner.totalReusedM3)}</strong></div>
+          </div>
+          <div><strong>Recommended placements:</strong> ${placements.join(' · ') || 'No retrofit'}</div>
+          <p>${reason}</p>
+          <div class="drawer-note">The proposed layout is shown on the right map. Motion follows modeled paths; movement between calculated states is illustrative.</div>
+          <button type="button" id="optimizer-apply" class="btn btn--primary">Apply &amp; replay</button>
+        </section>` : ''}
+    `;
+  }
+
+  private bindOptimizerStatusEvents(): void {
+    const winner = this.optimizerResult?.winner ?? null;
+    this.utilityDrawerEl.querySelector('#optimizer-apply')?.addEventListener('click', () => {
+      if (!winner) return;
+      this.stopReplayTimer();
+      this.state.mixedPlan = winner.plan;
+      this.optimizerPreview = null;
+      this.optimizerResult = null;
+      this.state.planMode = 'mixed_budget';
+      this.state.stepIndex = 0;
+      this.state.stepProgress = 0;
+      this.state.pausedBeforeStorm2 = false;
+      this.state.isPlaying = true;
+      this.updateUI();
+      this.replayStartedAt = performance.now();
+      this.replayStartProgress = 0;
+      this.scheduleNextTick();
+    });
+  }
+
+  private updateOptimizerDrawerStatus(): void {
+    if (this.state.utilityPanel !== 'optimizer') return;
+    const statusArea = this.utilityDrawerEl.querySelector('#optimizer-status-area');
+    const runBtn = this.utilityDrawerEl.querySelector<HTMLButtonElement>('#optimizer-run');
+    if (!statusArea || !runBtn) {
+      this.renderUtilityDrawer();
+      return;
+    }
+    runBtn.disabled = this.optimizerLoading;
+    runBtn.textContent = this.optimizerLoading ? 'Testing layouts…' : 'Run search';
+    statusArea.innerHTML = this.renderOptimizerStatusHtml();
+    this.bindOptimizerStatusEvents();
+  }
+
   private renderUtilityDrawer(): void {
     const panel = this.state.utilityPanel;
     if (!panel) {
@@ -1514,6 +1611,10 @@ export class CatchmentShiftApp {
       return;
     }
     this.utilityDrawerEl.hidden = false;
+
+    if (panel !== 'optimizer') {
+      delete this.utilityDrawerEl.dataset.optimizerKey;
+    }
 
     if (panel === 'key') {
       const city = CITIES[this.state.cityId];
@@ -1592,18 +1693,15 @@ export class CatchmentShiftApp {
       });
     } else if (panel === 'optimizer') {
       const dataset = this.getActiveDataset();
-      const winner = this.optimizerResult?.winner ?? null;
-      const placements = winner
-        ? ['A', 'B', 'C', 'D'].flatMap((roofId) => {
-            const control = winner.plan.controls[roofId as RoofId];
-            return control === 'none' ? [] : [`${roofId}: ${CONTROL_CATALOG[control].shortLabel}`];
-          }).concat(winner.plan.installRainGarden ? ['Rain Garden G1'] : [])
-        : [];
-      const reason = this.optimizerGoal === 'least_runoff'
-        ? 'Lowest modeled runoff to the outlet among feasible layouts; ties favor reuse, then lower cost.'
-        : this.optimizerGoal === 'most_reused'
-          ? 'Highest modeled reuse among feasible layouts; ties favor lower outlet runoff, then lower cost.'
-          : `Lowest upfront cost among layouts that reduce runoff reaching the drain by at least ${formatLitres(this.optimizerTargetM3)}.`;
+      const optimizerKey = `${this.state.cityId}|${this.optimizerGoal}|${dataset.id}`;
+      if (
+        this.utilityDrawerEl.dataset.optimizerKey === optimizerKey &&
+        this.utilityDrawerEl.querySelector('#optimizer-status-area')
+      ) {
+        this.updateOptimizerDrawerStatus();
+        return;
+      }
+      this.utilityDrawerEl.dataset.optimizerKey = optimizerKey;
 
       this.utilityDrawerEl.innerHTML = `
         <div class="drawer-head">
@@ -1621,32 +1719,11 @@ export class CatchmentShiftApp {
           <span class="optimizer-input-unit"><input id="optimizer-target" type="number" min="0" step="1000" value="${cubicMetresToLitres(this.optimizerTargetM3)}" /><span>L less runoff reaching drain</span></span>
         </label>` : ''}
         <label class="optimizer-field">Upfront budget
-          <span class="optimizer-budget-value">$${this.state.budgetUsd.toLocaleString()}</span>
+          <span id="optimizer-budget-value" class="optimizer-budget-value">$${this.state.budgetUsd.toLocaleString()}</span>
           <input id="optimizer-budget" type="range" min="50000" max="220000" step="10000" value="${this.state.budgetUsd}" />
         </label>
         <button type="button" id="optimizer-run" class="btn btn--primary" ${this.optimizerLoading ? 'disabled' : ''}>${this.optimizerLoading ? 'Testing layouts…' : 'Run search'}</button>
-        ${this.optimizerLoading ? `
-          <div class="optimizer-loading" aria-live="polite">
-            <strong>Testing retrofit layouts…</strong>
-            <span>${this.optimizerTestedCount > 0 ? `${this.optimizerTestedCount.toLocaleString()} plans tested` : 'Evaluating the selected storm and available sites'}</span>
-            ${this.optimizerShowSkeleton ? `<div class="optimizer-skeleton-card" aria-hidden="true"><i></i><i></i><div><i></i><i></i><i></i></div></div>` : ''}
-          </div>` : ''}
-        ${this.optimizerError ? `<div class="optimizer-warning" role="alert">${this.optimizerError}</div>` : ''}
-        ${this.optimizerResult && !winner ? `<div class="optimizer-warning" role="status">No layout meets that target within the selected budget. The maximum modeled runoff reduction is ${formatLitres(this.optimizerResult.maximumRunoffReductionM3)}.</div>` : ''}
-        ${winner && this.optimizerResult ? `
-          <section class="optimizer-result" aria-live="polite">
-            <div class="optimizer-result-kicker">Best of the modeled options evaluated · ${this.optimizerResult.testedCount.toLocaleString()} plans</div>
-            <h3>${this.optimizerGoal === 'least_runoff' ? `${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)} less runoff reaching the drain` : this.optimizerGoal === 'most_reused' ? `${formatLitres(winner.totalReusedM3)} water reused` : `Target met: ${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)} less runoff reaching the drain`}</h3>
-            <div class="optimizer-metrics">
-              <div><span>Upfront cost</span><strong>$${winner.upfrontEstimateUsd.toLocaleString()}</strong></div>
-              <div><span>Runoff reduction</span><strong>${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)}</strong></div>
-              <div><span>Water reused</span><strong>${formatLitres(winner.totalReusedM3)}</strong></div>
-            </div>
-            <div><strong>Recommended placements:</strong> ${placements.join(' · ') || 'No retrofit'}</div>
-            <p>${reason}</p>
-            <div class="drawer-note">The proposed layout is shown on the right map. Motion follows modeled paths; movement between calculated states is illustrative.</div>
-            <button type="button" id="optimizer-apply" class="btn btn--primary">Apply &amp; replay</button>
-          </section>` : ''}
+        <div id="optimizer-status-area">${this.renderOptimizerStatusHtml()}</div>
       `;
 
       this.utilityDrawerEl.querySelector('#optimizer-goal')?.addEventListener('change', (event) => {
@@ -1654,33 +1731,24 @@ export class CatchmentShiftApp {
         this.invalidateOptimizerSearch();
         this.updateUI();
       });
-      this.utilityDrawerEl.querySelector('#optimizer-target')?.addEventListener('change', (event) => {
-        this.optimizerTargetM3 = litresToCubicMetres(Math.max(0, Number((event.target as HTMLInputElement).value)));
+      this.utilityDrawerEl.querySelector('#optimizer-target')?.addEventListener('input', (event) => {
+        this.optimizerTargetM3 = litresToCubicMetres(Math.max(0, Number((event.target as HTMLInputElement).value) || 0));
         this.invalidateOptimizerSearch();
-        this.updateUI();
+        this.updateOptimizerDrawerStatus();
+        this.renderMaps();
       });
-      this.utilityDrawerEl.querySelector('#optimizer-budget')?.addEventListener('change', (event) => {
+      this.utilityDrawerEl.querySelector('#optimizer-budget')?.addEventListener('input', (event) => {
         this.invalidateOptimizerSearch();
         this.state.budgetUsd = Number((event.target as HTMLInputElement).value);
-        this.updateUI();
+        const budgetValueEl = this.utilityDrawerEl.querySelector('#optimizer-budget-value');
+        if (budgetValueEl) {
+          budgetValueEl.textContent = `$${this.state.budgetUsd.toLocaleString()}`;
+        }
+        this.updateOptimizerDrawerStatus();
+        this.renderMaps();
       });
       this.utilityDrawerEl.querySelector('#optimizer-run')?.addEventListener('click', () => this.startBestPlanSearch());
-      this.utilityDrawerEl.querySelector('#optimizer-apply')?.addEventListener('click', () => {
-        if (!winner) return;
-        this.stopReplayTimer();
-        this.state.mixedPlan = winner.plan;
-        this.optimizerPreview = null;
-        this.optimizerResult = null;
-        this.state.planMode = 'mixed_budget';
-        this.state.stepIndex = 0;
-        this.state.stepProgress = 0;
-        this.state.pausedBeforeStorm2 = false;
-        this.state.isPlaying = true;
-        this.updateUI();
-        this.replayStartedAt = performance.now();
-        this.replayStartProgress = 0;
-        this.scheduleNextTick();
-      });
+      this.bindOptimizerStatusEvents();
     } else {
       // Compare other plans (full leaderboard tucked behind button)
       const ds = RAINFALL_DATASETS[this.state.rainfallDatasetId];
