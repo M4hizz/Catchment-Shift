@@ -38,6 +38,8 @@ import {
   type MapClickHit,
   type TankMoveTransition,
 } from './mapRenderer';
+import { IntroStage } from './introStage';
+import { parseEntryRoute } from './introUrl';
 
 type TopMode = 'compare' | 'trace';
 type PlanMode = 'teaching_3tank' | 'mixed_budget';
@@ -157,16 +159,18 @@ export class CatchmentShiftApp {
   private rightHeadEl!: HTMLElement;
   private inspectorDrawerEl!: HTMLElement;
   private utilityDrawerEl!: HTMLElement;
+  private appShellEl!: HTMLElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.geometry = loadCityGeometry('brampton');
+    const entry = parseEntryRoute(window.location);
+    this.geometry = loadCityGeometry(entry.cityId);
 
     this.state = {
-      cityId: 'brampton',
-      mode: 'compare',
+      cityId: entry.cityId,
+      mode: entry.initialMode,
       planMode: 'teaching_3tank',
-      sites: createDefaultSiteConfigs('brampton'),
+      sites: createDefaultSiteConfigs(entry.cityId),
       gardenAvailable: true,
       budgetUsd: 130000,
       // Open directly on the two competing layouts so the story is immediate
@@ -195,11 +199,16 @@ export class CatchmentShiftApp {
       tankMoveTransition: null,
     };
 
+    document.title = `Catchment Shift — ${CITIES[entry.cityId].name} Stormwater Planner`;
     this.renderShell();
     this.setupCanvases();
     this.bindEvents();
     this.startRoutePulse();
     this.updateUI();
+
+    if (!entry.skipIntro) {
+      this.mountIntroStage();
+    }
   }
 
   private renderShell(): void {
@@ -306,6 +315,61 @@ export class CatchmentShiftApp {
     this.rightHeadEl = this.root.querySelector('#right-head')!;
     this.inspectorDrawerEl = this.root.querySelector('#inspector-drawer')!;
     this.utilityDrawerEl = this.root.querySelector('#utility-drawer')!;
+    this.appShellEl = this.root.querySelector('.app-shell')!;
+  }
+
+  private mountIntroStage(): void {
+    this.appShellEl.classList.add('app-shell--under-intro');
+    this.appShellEl.setAttribute('aria-hidden', 'true');
+
+    new IntroStage(this.root, {
+      getSimulatorMapRect: () => {
+        const useRight =
+          this.leftCardEl.classList.contains('map-card--mobile-hidden') &&
+          !this.rightCardEl.hidden;
+        const wrap = useRight
+          ? this.rightCanvasEl.parentElement
+          : this.leftCanvasEl.parentElement;
+        return wrap?.getBoundingClientRect() ?? null;
+      },
+      onPrepareSimulator: () => {
+        if (this.state.cityId !== 'oakville') {
+          this.switchCity('oakville');
+        }
+        this.state.mode = 'compare';
+        this.state.planMode = 'teaching_3tank';
+        this.state.rainfallDatasetId = 'two_storm_teaching';
+        this.appShellEl.classList.remove('app-shell--under-intro');
+        this.appShellEl.removeAttribute('aria-hidden');
+        this.updateUI();
+        this.triggerResize();
+      },
+      onEnterSimulator: () => {
+        this.appShellEl.classList.remove('app-shell--under-intro');
+        this.appShellEl.removeAttribute('aria-hidden');
+        this.updateUI();
+        this.triggerResize();
+        this.leftCanvasEl.focus({ preventScroll: true });
+      },
+    });
+  }
+
+  private switchCity(cityId: CityId): void {
+    this.stopReplayTimer();
+    this.invalidateOptimizerSearch();
+    this.state.cityId = cityId;
+    this.geometry = loadCityGeometry(cityId);
+    this.leftCanvas.setDataset(this.geometry);
+    this.rightCanvas.setDataset(this.geometry);
+    this.state.sites = createDefaultSiteConfigs(cityId);
+    this.state.userAssignment = { primary: 'C', secondary: 'B' };
+    this.state.undoStack = [];
+    this.state.stepIndex = 0;
+    this.state.stepProgress = 1;
+    this.state.pausedBeforeStorm2 = false;
+    this.state.camera = { ...DEFAULT_CAMERA };
+    this.state.selection = null;
+    document.title = `Catchment Shift — ${CITIES[cityId].name} Stormwater Planner`;
   }
 
   private setupCanvases(): void {
@@ -614,22 +678,7 @@ export class CatchmentShiftApp {
     });
 
     this.citySelect.addEventListener('change', () => {
-      this.stopReplayTimer();
-      this.invalidateOptimizerSearch();
-      const cityId = this.citySelect.value as CityId;
-      this.state.cityId = cityId;
-      this.geometry = loadCityGeometry(cityId);
-      this.leftCanvas.setDataset(this.geometry);
-      this.rightCanvas.setDataset(this.geometry);
-      this.state.sites = createDefaultSiteConfigs(cityId);
-      this.state.userAssignment = { primary: 'C', secondary: 'B' };
-      this.state.undoStack = [];
-      this.state.stepIndex = 0;
-      this.state.stepProgress = 1;
-      this.state.pausedBeforeStorm2 = false;
-      this.state.camera = { ...DEFAULT_CAMERA };
-      this.state.selection = null;
-      document.title = `Catchment Shift — ${CITIES[cityId].name} Stormwater Planner`;
+      this.switchCity(this.citySelect.value as CityId);
       this.updateUI();
     });
 
