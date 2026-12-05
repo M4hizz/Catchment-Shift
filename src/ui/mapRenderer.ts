@@ -387,7 +387,7 @@ export class DrainageNeighborhoodCanvas {
   private drawRainOverlay(state: DrainageMapRenderState): void {
     if (state.rainIntensity <= 0.01) return;
     const { ctx } = this;
-    const progress = state.reducedMotion ? 0 : (state.animClockMs * 0.018) % 18;
+    const fallOffset = state.reducedMotion ? 0 : (state.animClockMs * 0.045) % 24;
     ctx.save();
     ctx.globalAlpha = Math.min(0.28, state.rainIntensity * 0.28);
     ctx.strokeStyle = '#4d91a0';
@@ -395,8 +395,8 @@ export class DrainageNeighborhoodCanvas {
     for (let x = -24; x < this.cssWidth + 24; x += 24) {
       for (let y = -24; y < this.cssHeight + 24; y += 24) {
         ctx.beginPath();
-        ctx.moveTo(x + progress, y);
-        ctx.lineTo(x - 3 + progress, y + 9);
+        ctx.moveTo(x, y + fallOffset);
+        ctx.lineTo(x - 3, y + 9 + fallOffset);
         ctx.stroke();
       }
     }
@@ -854,8 +854,6 @@ export class DrainageNeighborhoodCanvas {
     if (!state.showRoutes) return;
 
     const { ctx } = this;
-    const progress = Math.max(0, Math.min(1, state.stepProgress));
-
     for (const route of state.stepResult.routes) {
       if (route.volumeM3 <= 0.05) continue;
       if (state.dimNonContributing && state.selectedOutletId === 'CB-61879') {
@@ -865,8 +863,7 @@ export class DrainageNeighborhoodCanvas {
       }
 
       const p0 = this.getNodeScreenPoint(route.fromNodeId, vp);
-      const target = this.getNodeScreenPoint(route.toNodeId, vp);
-      const p1: Point2D = [p0[0] + (target[0] - p0[0]) * progress, p0[1] + (target[1] - p0[1]) * progress];
+      const p1 = this.getNodeScreenPoint(route.toNodeId, vp);
       this.lastRoutesRendered.push({ route, p0, p1 });
 
       const isSelected = state.selectedRouteId === route.id;
@@ -884,8 +881,11 @@ export class DrainageNeighborhoodCanvas {
 
       ctx.save();
       if (state.dryGapSpotlight) {
-        ctx.globalAlpha = 0.22;
+        ctx.globalAlpha = 0.72;
       }
+      const dx = p1[0] - p0[0];
+      const dy = p1[1] - p0[1];
+      const len = Math.hypot(dx, dy);
       ctx.strokeStyle = isSelected ? '#0f172a' : strokeColor;
       ctx.lineWidth = lineWidth;
       ctx.setLineDash(dashPattern);
@@ -895,10 +895,18 @@ export class DrainageNeighborhoodCanvas {
       ctx.lineTo(p1[0], p1[1]);
       ctx.stroke();
 
-      const dx = p1[0] - p0[0];
-      const dy = p1[1] - p0[1];
-      const len = Math.hypot(dx, dy);
-      if (len > 18 && progress >= 0.99) {
+      if (!state.reducedMotion && len > 10) {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = Math.max(2, lineWidth * 0.48);
+        ctx.setLineDash([3, 9]);
+        ctx.lineDashOffset = -((state.animClockMs * 0.035) % 12);
+        ctx.beginPath();
+        ctx.moveTo(p0[0], p0[1]);
+        ctx.lineTo(p1[0], p1[1]);
+        ctx.stroke();
+      }
+
+      if (len > 18) {
         const angle = Math.atan2(dy, dx);
         const ax = p0[0] + dx * 0.65;
         const ay = p0[1] + dy * 0.65;
@@ -914,13 +922,35 @@ export class DrainageNeighborhoodCanvas {
         ctx.fill();
       }
       if (!state.reducedMotion && route.volumeM3 > 0.05 && len > 10) {
-        const phase = (state.animClockMs * 0.00042) % 1;
-        for (const offset of [0, 0.52]) {
+        const phase = (state.animClockMs * 0.0016) % 1;
+        const offsets = len > 90 ? [0, 1 / 3, 2 / 3] : [0.35];
+        const angle = Math.atan2(dy, dx);
+        for (const offset of offsets) {
           const t = (phase + offset) % 1;
+          const x = p0[0] + dx * t;
+          const y = p0[1] + dy * t;
           ctx.beginPath();
-          ctx.arc(p0[0] + dx * t, p0[1] + dy * t, 2.5, 0, Math.PI * 2);
+          ctx.arc(x, y, 7, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.shadowColor = strokeColor;
+          ctx.shadowBlur = 7;
+          ctx.fill();
+          ctx.shadowBlur = 0;
+          ctx.beginPath();
+          ctx.arc(x, y, 4.2, 0, Math.PI * 2);
           ctx.fillStyle = strokeColor;
           ctx.fill();
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(angle);
+          ctx.beginPath();
+          ctx.moveTo(5, 0);
+          ctx.lineTo(-3, -3);
+          ctx.lineTo(-3, 3);
+          ctx.closePath();
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.restore();
         }
       }
       ctx.restore();

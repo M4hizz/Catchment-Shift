@@ -100,6 +100,11 @@ function renderLayoutBlocks(assignment: TankAssignment): string {
   return `<span class="tank-blocks"><span class="tank-block">${assignment.primary}×2</span><span class="tank-block">${assignment.secondary}×1</span></span>`;
 }
 
+function quickPhaseFade(progress: number): number {
+  const ramp = Math.max(0, Math.min(1, progress * 4));
+  return 1 - Math.pow(1 - ramp, 3);
+}
+
 export class CatchmentShiftApp {
   private readonly root: HTMLElement;
   private geometry: FootprintGeometryDataset;
@@ -1697,6 +1702,12 @@ export class CatchmentShiftApp {
     };
 
     const now = performance.now();
+    const previousStep = ds.steps[stepIdx - 1];
+    const rainIntensity = currentStep.phase.startsWith('storm')
+      ? quickPhaseFade(this.state.stepProgress)
+      : previousStep?.phase.startsWith('storm')
+        ? quickPhaseFade(1 - this.state.stepProgress)
+        : 0;
     const selectedRoofId = this.state.selection?.kind === 'roof' ? this.state.selection.roofId : null;
     const selectedRouteId = this.state.selection?.kind === 'route' ? this.state.selection.route.id : null;
 
@@ -1704,9 +1715,7 @@ export class CatchmentShiftApp {
       stepResult: leftSim.steps[stepIdx],
       previousStepResult: leftSim.steps[stepIdx - 1],
       stepProgress: this.state.stepProgress,
-      rainIntensity: currentStep.phase === 'storm1' || currentStep.phase === 'storm2' || currentStep.phase === 'storm3'
-        ? this.state.stepProgress
-        : ds.steps[stepIdx - 1]?.phase.startsWith('storm') ? 1 - this.state.stepProgress : 0,
+      rainIntensity,
       reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
       showTerrain: this.state.showTerrain,
       plan: active.leftPlan,
@@ -1737,9 +1746,7 @@ export class CatchmentShiftApp {
         stepResult: rightSim.steps[stepIdx],
         previousStepResult: rightSim.steps[stepIdx - 1],
         stepProgress: this.state.stepProgress,
-        rainIntensity: currentStep.phase === 'storm1' || currentStep.phase === 'storm2' || currentStep.phase === 'storm3'
-          ? this.state.stepProgress
-          : ds.steps[stepIdx - 1]?.phase.startsWith('storm') ? 1 - this.state.stepProgress : 0,
+        rainIntensity,
         reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
         showTerrain: this.state.showTerrain,
         plan: active.rightPlan,
