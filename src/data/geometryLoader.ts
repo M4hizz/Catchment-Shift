@@ -1,6 +1,7 @@
 import bundledContext from './context.json';
 import bundledFootprints from './footprints.json';
-import type { RoofId, RoofScenarioConfig } from './scenario';
+import bundledOakville from './oakville.json';
+import { CITIES, type CityId, type RoofId, type RoofScenarioConfig } from './scenario';
 
 export type Point2D = readonly [number, number];
 export type Ring2D = readonly Point2D[];
@@ -386,6 +387,65 @@ export function loadFootprintGeometry(
       northOutletElevM: cbNorth?.elevationM ?? 202.05,
     },
     boundsMeters,
+  };
+}
+
+export function loadCityGeometry(cityId: CityId): FootprintGeometryDataset {
+  if (cityId === 'brampton') {
+    return loadFootprintGeometry(CITIES.brampton.roofs);
+  }
+
+  const oak = bundledOakville as {
+    candidates: Array<{ objectId: number; rings: readonly (readonly (readonly number[])[])[] }>;
+    contextBuildings: Array<{ objectId: number; rings: readonly (readonly (readonly number[])[])[] }>;
+    streets: Array<{ objectId: number; name: string; paths: readonly (readonly (readonly number[])[])[] }>;
+  };
+
+  const payloads: BundledFootprintsPayload = {
+    features: oak.candidates.map((c) => ({ objectId: c.objectId, rings: c.rings })),
+  };
+  const ctx: BundledContextPayload = {
+    buildings: oak.contextBuildings,
+    streets: oak.streets,
+    catchBasins: [],
+    contours: [],
+  };
+
+  const ds = loadFootprintGeometry(CITIES.oakville.roofs, payloads, ctx);
+  const bnds = ds.boundsMeters;
+
+  const southBasin: Point2D = [(bnds.minX + bnds.maxX) / 2 - 20, bnds.minY - 30];
+  const northOutlet: Point2D = [bnds.maxX + 40, bnds.maxY - 20];
+  const pavedCenter: Point2D = [southBasin[0] - 95, southBasin[1] - 12];
+  const gardenCenter: Point2D = [southBasin[0] + 110, southBasin[1] - 12];
+
+  const pavedLotRingMeters = [
+    [pavedCenter[0] - 38, pavedCenter[1] - 22],
+    [pavedCenter[0] + 38, pavedCenter[1] - 18],
+    [pavedCenter[0] + 32, pavedCenter[1] + 20],
+    [pavedCenter[0] - 38, pavedCenter[1] + 16],
+    [pavedCenter[0] - 38, pavedCenter[1] - 22],
+  ] as Ring2D;
+  const gardenZoneRingMeters = makeRectRing(gardenCenter[0], gardenCenter[1], 24, 14);
+
+  return {
+    ...ds,
+    viewLabel: 'Real Oakville building footprints',
+    boundsMeters: computeBounds([
+      ...Object.values(ds.footprints).flatMap((fp) => fp.ringsMeters),
+      pavedLotRingMeters,
+      gardenZoneRingMeters,
+    ]),
+    blockDrainage: {
+      pavedLotRingMeters,
+      pavedLotCenterMeters: pavedCenter,
+      gardenZoneRingMeters,
+      gardenZoneCenterMeters: gardenCenter,
+      southBasinCenterMeters: southBasin,
+      southBasinElevM: 94.2,
+      northOutletCenterMeters: northOutlet,
+      northOutletElevM: 91.8,
+    },
   };
 }
 

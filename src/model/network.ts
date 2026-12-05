@@ -1,5 +1,5 @@
 import type { RainfallDataset } from '../data/rainfall';
-import { SCENARIO_ROOFS, type RoofId } from '../data/scenario';
+import { CITIES, type CityId, type RoofId } from '../data/scenario';
 import { clampShare, type TankAssignment } from './catchment';
 
 export type DrainagePointId = 'CB-61879' | 'OUTLET-NE';
@@ -204,20 +204,20 @@ export const SITE_UNKNOWNS_NOTES: Record<RoofId, string> = {
   D: 'Check loading-bay setback and buried storm lateral before cistern siting.',
 };
 
-export function createDefaultSiteConfigs(): Record<RoofId, SiteConfig> {
+export function createDefaultSiteConfigs(cityId: CityId = 'brampton'): Record<RoofId, SiteConfig> {
   const configs = {} as Record<RoofId, SiteConfig>;
-  for (const r of SCENARIO_ROOFS) {
+  for (const r of CITIES[cityId].roofs) {
     configs[r.id] = {
       id: r.id,
       objectId: r.objectId,
       areaM2: r.areaM2,
       runoffCoeff: 0.9,
       connectableShare: r.defaultConnectableShare,
-      dailyReuseM3: DEFAULT_DAILY_REUSE_M3[r.id],
+      dailyReuseM3: r.defaultDailyReuseM3,
       available: true,
       control: 'none',
       outletTarget: r.id === 'A' ? 'OUTLET-NE' : 'CB-61879',
-      unknownsNote: SITE_UNKNOWNS_NOTES[r.id],
+      unknownsNote: r.unknownsNote,
     };
   }
   return configs;

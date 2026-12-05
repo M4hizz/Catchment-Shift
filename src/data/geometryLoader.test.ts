@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SCENARIO_ROOFS } from './scenario';
-import { loadFootprintGeometry } from './geometryLoader';
+import { loadCityGeometry, loadFootprintGeometry } from './geometryLoader';
 
 describe('geometryLoader', () => {
   it('loads real bundled Brampton building footprints offline', () => {
@@ -14,6 +14,14 @@ describe('geometryLoader', () => {
       expect(fp.ringsMeters.length).toBeGreaterThan(0);
       expect(fp.ringsMeters[0].length).toBeGreaterThanOrEqual(4);
     }
+  });
+
+  it('loads real bundled Oakville building footprints and streets offline', () => {
+    const oakville = loadCityGeometry('oakville');
+    expect(oakville.mode).toBe('real');
+    expect(oakville.viewLabel).toBe('Real Oakville building footprints');
+    expect(oakville.contextStreets.length).toBeGreaterThan(0);
+    expect(oakville.footprints.A.ringsMeters[0].length).toBeGreaterThanOrEqual(4);
   });
 
   it('falls back to area-proportional schematic view when polygons are unavailable', () => {
