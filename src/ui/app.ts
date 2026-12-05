@@ -1,6 +1,7 @@
 import { loadCityGeometry, type FootprintGeometryDataset } from '../data/geometryLoader';
 import { RAINFALL_DATASETS, type RainfallPeriodId } from '../data/rainfall';
 import { CITIES, type CityId, type RoofId } from '../data/scenario';
+import { cubicMetresToLitres, formatLitreCountRounded, formatLitres, formatLitresRounded, litresToCubicMetres } from '../data/volume';
 import {
   BASELINE_LAYOUT,
   isSameLayout,
@@ -26,6 +27,7 @@ import {
   type RouteFlowRecord,
   type PlanSearchGoal,
   type PlanSearchResult,
+  type SimulationStepResult,
   type SimulationSummary,
   type SiteConfig,
 } from '../model/network';
@@ -103,6 +105,10 @@ function renderLayoutBlocks(assignment: TankAssignment): string {
 function quickPhaseFade(progress: number): number {
   const ramp = Math.max(0, Math.min(1, progress * 4));
   return 1 - Math.pow(1 - ramp, 3);
+}
+
+function tankRoomM3(step: SimulationStepResult): number {
+  return Object.values(step.sites).reduce((sum, site) => sum + site.freeCapacityM3, 0);
 }
 
 export class CatchmentShiftApp {
@@ -753,7 +759,7 @@ export class CatchmentShiftApp {
     });
     const ds = RAINFALL_DATASETS[this.state.rainfallDatasetId];
     const sim = simulateNetwork(this.state.sites, tankAssignmentToPlan(preview.nextAssignment), ds, false);
-    return `Drop → ${preview.nextAssignment.primary}×2 + ${preview.nextAssignment.secondary}×1 · ${sim.totalCapturedOnceM3.toFixed(1)} m³`;
+    return `Drop → ${preview.nextAssignment.primary}×2 + ${preview.nextAssignment.secondary}×1 · ${formatLitres(sim.totalCapturedOnceM3)} rain collected`;
   }
 
   private commitUserTankMove(role: TankRole, targetRoofId: RoofId, animateGlide: boolean): void {
@@ -888,22 +894,37 @@ export class CatchmentShiftApp {
     const stepIdx = Math.min(this.state.stepIndex, ds.steps.length - 1);
     const step = sim.steps[stepIdx];
 
+    if (hit.kind === 'tank') {
+      const snap = step.sites[hit.roofId];
+      const stored = snap.capacityM3 > 0
+        ? `${formatLitreCountRounded(snap.endStoredM3, 1000)} of ${formatLitres(snap.capacityM3)} stored`
+        : 'No tank installed';
+      const reused = this.getActiveDataset().steps[stepIdx].phase === 'dry' && snap.reusedNowM3 > 0
+        ? ` · ${formatLitres(snap.reusedNowM3)} reused between storms`
+        : '';
+      return { canvasSide, x, y, text: `Roof ${hit.roofId} tank · ${stored}${reused}` };
+    }
     if (hit.kind === 'roof') {
       const site = this.state.sites[hit.roofId];
       const fp = this.geometry.footprints[hit.roofId];
       const snap = step.sites[hit.roofId];
-      const storageTxt = snap.capacityM3 > 0 ? ` · ${snap.endStoredM3.toFixed(0)}/${snap.capacityM3} m³ stored` : '';
+      const storageTxt = snap.capacityM3 > 0
+        ? ` · ${formatLitreCountRounded(snap.endStoredM3, 1000)} of ${formatLitres(snap.capacityM3)} stored`
+        : '';
+      const reusedTxt = this.getActiveDataset().steps[stepIdx].phase === 'dry' && snap.reusedNowM3 > 0
+        ? ` · ${formatLitres(snap.reusedNowM3)} reused between storms`
+        : '';
       return {
         canvasSide,
         x,
         y,
-        text: `Roof ${hit.roofId} · ${site.areaM2.toLocaleString()} m² · visual height ~${fp.schematicHeightM.toFixed(1)} m${storageTxt}`,
+        text: `Roof ${hit.roofId} · ${site.areaM2.toLocaleString()} m² · visual height ~${fp.schematicHeightM.toFixed(1)} m${storageTxt}${reusedTxt}`,
       };
     }
     if (hit.kind === 'outlet') {
       const vol = hit.outletId === 'CB-61879' ? step.southBasinVolumeM3 : step.northOutletVolumeM3;
       const name = hit.outletId === 'CB-61879' ? this.geometry.blockDrainage.southBasinLabel : this.geometry.blockDrainage.northOutletLabel;
-      return { canvasSide, x, y, text: `${name} · ${vol.toFixed(1)} m³ reaching drain` };
+      return { canvasSide, x, y, text: `${name} · ${formatLitres(vol)} runoff reaching the drain` };
     }
     if (hit.kind === 'garden') {
       const g = step.garden;
@@ -912,15 +933,16 @@ export class CatchmentShiftApp {
         x,
         y,
         text: g.installed
-          ? `Rain Garden G1 · ${g.endStoredM3.toFixed(1)}/${g.capacityM3} m³ stored`
+          ? `Rain Garden G1 · ${formatLitres(g.endStoredM3)} of ${formatLitres(g.capacityM3)} stored`
           : 'Rain Garden Site G1 (180 m² · $32k est.)',
       };
     }
     if (hit.kind === 'paved') {
-      return { canvasSide, x, y, text: `Paved Lot P1 · 6,400 m² · ${step.pavedGeneratedM3.toFixed(1)} m³ runoff` };
+      return { canvasSide, x, y, text: `Paved Lot P1 · 6,400 m² · ${formatLitres(step.pavedGeneratedM3)} runoff generated` };
     }
     if (hit.kind === 'route') {
-      return { canvasSide, x, y, text: `${hit.route.fromLabel} → ${hit.route.toLabel}: ${hit.route.volumeM3.toFixed(1)} m³` };
+      const flowLabel = hit.route.kind === 'overflow' ? 'overflowed' : 'flowing along this route';
+      return { canvasSide, x, y, text: `${hit.route.fromLabel} → ${hit.route.toLabel}: ${formatLitres(hit.route.volumeM3)} ${flowLabel}` };
     }
     return null;
   }
@@ -1019,9 +1041,8 @@ export class CatchmentShiftApp {
 
       // Single prominent spot for runoff reaching selected drain on Trace
       this.heroBarEl.innerHTML = `
-        <span class="hero-number hero-number--amber">${vol.toFixed(1)} m³</span>
         <div class="hero-context">
-          <div class="hero-question">Where does the water at ${label} come from?</div>
+          <div class="hero-question">${formatLitres(vol)} runoff reaching ${label}</div>
           <div class="hero-sub">Upstream area: <strong>${area.toLocaleString()} m²</strong> · <em>Assumed connections &amp; ${this.state.traceRainfallMm} mm modeled storm</em></div>
         </div>
       `;
@@ -1036,34 +1057,22 @@ export class CatchmentShiftApp {
     const diff = isThreeTank
       ? rightStep.cumulativeCapturedOnceM3 - leftStep.cumulativeCapturedOnceM3
       : leftStep.cumulativeOutletM3 - rightStep.cumulativeOutletM3;
-    const sign = diff >= 0 ? '+' : '−';
-    const numClass = diff >= 0 ? 'hero-number' : 'hero-number hero-number--amber';
-
     const cityLabel = CITIES[this.state.cityId].name;
     const phase = ds.steps[stepIdx].phase;
     const phaseLabel = phase === 'dry' ? 'Dry gap' : phase === 'storm1' ? 'Storm 1' : phase === 'storm2' ? 'Storm 2' : 'Storm 3';
-    const remainingStorage = (step: typeof leftStep): number =>
-      Object.values(step.sites).reduce((sum, site) => sum + site.freeCapacityM3, 0) +
-      Math.max(0, step.garden.capacityM3 - step.garden.endStoredM3);
-    const phaseNote = this.state.pausedBeforeStorm2
-      ? `Room left before Storm 2: ${remainingStorage(leftStep).toFixed(0)} m³ in ${isThreeTank ? 'Layout 1' : 'Existing block'} · ${remainingStorage(rightStep).toFixed(0)} m³ in ${isThreeTank ? 'Layout 2' : 'Proposed retrofit'}`
-      : `${cityLabel} (${CITIES[this.state.cityId].blockLabel}) · ${phaseLabel} cumulative`;
-    const headline = isThreeTank
-      ? diff >= 0
-        ? `Layout 2 is ahead by ${Math.abs(diff).toFixed(1)} m³ captured`
-        : `Layout 1 is ahead by ${Math.abs(diff).toFixed(1)} m³ captured`
-      : diff >= 0
-        ? `Proposed retrofit sends ${Math.abs(diff).toFixed(1)} m³ less runoff to the outlet`
-        : `Existing block sends ${Math.abs(diff).toFixed(1)} m³ less runoff to the outlet`;
-    const scope = isThreeTank
-      ? `Both layouts use the same rain and 120 m³ storage · ${rightStep.cumulativeCapturedOnceM3.toFixed(0)} vs. ${leftStep.cumulativeCapturedOnceM3.toFixed(0)} m³ captured`
-      : `${rightStep.cumulativeOutletM3.toFixed(0)} vs. ${leftStep.cumulativeOutletM3.toFixed(0)} m³ runoff to the outlet`;
+    const firstLayout = isThreeTank ? 'Layout 1' : 'Existing block';
+    const secondLayout = isThreeTank ? 'Layout 2' : 'Proposed retrofit';
+    const headline = this.state.pausedBeforeStorm2
+      ? `Before Storm 2: ${firstLayout} has room for ${formatLitresRounded(tankRoomM3(leftStep), 1000)} · ${secondLayout} has room for ${formatLitresRounded(tankRoomM3(rightStep), 1000)}`
+      : isThreeTank
+        ? `${diff >= 0 ? secondLayout : firstLayout} leads: ${formatLitres(Math.abs(diff))} more rain collected`
+        : `${diff >= 0 ? secondLayout : firstLayout}: ${formatLitres(Math.abs(diff))} less runoff reaching the drain`;
+    const context = `${cityLabel} (${CITIES[this.state.cityId].blockLabel}) · ${this.state.pausedBeforeStorm2 ? 'Dry gap pause' : `${phaseLabel} cumulative`}`;
 
     this.heroBarEl.innerHTML = `
-      <span class="${numClass}">${sign}${Math.abs(diff).toFixed(1)} m³</span>
       <div class="hero-context">
         <div class="hero-question">${headline}</div>
-        <div class="hero-sub"><strong>${scope}</strong> · ${phaseNote}</div>
+        <div class="hero-sub">${context}</div>
       </div>
     `;
   }
@@ -1227,11 +1236,22 @@ export class CatchmentShiftApp {
         ? `Layout 2 ${renderLayoutBlocks(this.reconcileUserAssignment() ?? { primary: 'C', secondary: 'B' })}`
         : 'Proposed retrofit';
 
+    const leftMetric = this.state.pausedBeforeStorm2
+      ? `Room for ${formatLitresRounded(tankRoomM3(leftStep), 1000)} before Storm 2`
+      : this.state.planMode === 'teaching_3tank'
+        ? `${formatLitres(leftStep.cumulativeCapturedOnceM3)} rain collected`
+        : `${formatLitres(leftStep.cumulativeOutletM3)} runoff reaching drain`;
+    const rightMetric = this.state.pausedBeforeStorm2
+      ? `Room for ${formatLitresRounded(tankRoomM3(rightStep), 1000)} before Storm 2`
+      : this.state.planMode === 'teaching_3tank'
+        ? `${formatLitres(rightStep.cumulativeCapturedOnceM3)} rain collected`
+        : `${formatLitres(rightStep.cumulativeOutletM3)} runoff reaching drain`;
+
     this.leftHeadEl.innerHTML = `
       <div class="map-tag">
         <span class="map-tag-title">${leftBlocks}</span>
         <span class="map-tag-metrics">
-          <span class="metric-teal">${this.state.planMode === 'teaching_3tank' ? `${leftStep.cumulativeCapturedOnceM3.toFixed(1)} m³ captured once` : `${leftStep.cumulativeOutletM3.toFixed(1)} m³ runoff to outlet`}</span>
+          <span class="metric-teal">${leftMetric}</span>
         </span>
       </div>
     `;
@@ -1239,7 +1259,7 @@ export class CatchmentShiftApp {
       <div class="map-tag">
         <span class="map-tag-title">${rightBlocks}</span>
         <span class="map-tag-metrics">
-          <span class="metric-teal">${this.state.planMode === 'teaching_3tank' ? `${rightStep.cumulativeCapturedOnceM3.toFixed(1)} m³ captured once` : `${rightStep.cumulativeOutletM3.toFixed(1)} m³ runoff to outlet`}</span>
+          <span class="metric-teal">${rightMetric}</span>
         </span>
       </div>
     `;
@@ -1267,8 +1287,8 @@ export class CatchmentShiftApp {
           </div>
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
-        <div><strong>Step volume:</strong> ${(isSouth ? stepSnap.southBasinVolumeM3 : stepSnap.northOutletVolumeM3).toFixed(1)} m³</div>
-        <div><strong>Cumulative:</strong> ${(isSouth ? sim.totalSouthBasinM3 : sim.totalOutletM3).toFixed(1)} m³</div>
+        <div><strong>Step runoff reaching drain:</strong> ${formatLitres(isSouth ? stepSnap.southBasinVolumeM3 : stepSnap.northOutletVolumeM3)}</div>
+        <div><strong>Cumulative runoff reaching drain:</strong> ${formatLitres(isSouth ? sim.totalSouthBasinM3 : sim.totalOutletM3)}</div>
         <div class="drawer-note"><em>Surface paths follow slope contours; roof-to-pipe links are assumed.</em></div>
       `;
     } else if (sel.kind === 'route') {
@@ -1289,7 +1309,8 @@ export class CatchmentShiftApp {
           </div>
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
-        <div><strong>Step volume:</strong> ${r.volumeM3.toFixed(2)} m³</div>
+        <div><strong>Water flowing along this route:</strong> ${formatLitres(r.volumeM3)}</div>
+        ${r.kind === 'overflow' ? `<div><strong>Overflow:</strong> ${formatLitres(r.volumeM3)} overflowed</div>` : ''}
         ${elevationDrop !== null ? `<div><strong>Elevation drop:</strong> ${elevationDrop.toFixed(2)} m</div>` : ''}
         <div class="drawer-note">${r.evidenceLabel}</div>
       `;
@@ -1299,18 +1320,19 @@ export class CatchmentShiftApp {
           <div><h2 class="drawer-title">Paved Lot P1</h2><div class="drawer-sub">6,400 m² · C = 0.85</div></div>
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
-        <div><strong>Step runoff:</strong> ${stepSnap.pavedGeneratedM3.toFixed(2)} m³</div>
-        <div><strong>To Garden G1:</strong> ${stepSnap.pavedToGardenM3.toFixed(2)} m³</div>
+        <div><strong>Runoff generated:</strong> ${formatLitres(stepSnap.pavedGeneratedM3)}</div>
+        <div><strong>Runoff sent to Garden G1:</strong> ${formatLitres(stepSnap.pavedToGardenM3)}</div>
       `;
     } else if (sel.kind === 'garden') {
       const g = stepSnap.garden;
       this.inspectorDrawerEl.innerHTML = `
         <div class="drawer-head">
-          <div><h2 class="drawer-title">Rain Garden G1</h2><div class="drawer-sub">180 m² · ${RAIN_GARDEN_SPEC.usableStorageM3} m³ storage</div></div>
+          <div><h2 class="drawer-title">Rain Garden G1</h2><div class="drawer-sub">180 m² · ${formatLitres(RAIN_GARDEN_SPEC.usableStorageM3)} storage capacity</div></div>
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
         <div><strong>Status:</strong> ${g.installed ? 'Installed' : 'Candidate site'}</div>
-        <div><strong>Stored / Soaked in:</strong> ${g.endStoredM3.toFixed(1)} m³ / ${g.infiltratedNowM3.toFixed(1)} m³</div>
+        <div><strong>Stored:</strong> ${formatLitres(g.endStoredM3)} · <strong>Soaked into the ground:</strong> ${formatLitres(g.infiltratedNowM3)}</div>
+        ${g.overflowNowM3 > 0 ? `<div><strong>Water that overflowed:</strong> ${formatLitres(g.overflowNowM3)} overflowed</div>` : ''}
         <div class="drawer-note"><em>Est. $${RAIN_GARDEN_SPEC.upfrontEstimateUsd.toLocaleString()} upfront · ~$${RAIN_GARDEN_SPEC.annualOmEstimateUsd.toLocaleString()}/yr upkeep</em></div>
       `;
     } else {
@@ -1327,9 +1349,9 @@ export class CatchmentShiftApp {
         this.state.planMode === 'mixed_budget'
           ? `<div class="drawer-row"><label>Cistern</label><select id="dr-ctrl">
               <option value="none" ${this.state.mixedPlan.controls[roofId] === 'none' ? 'selected' : ''}>None</option>
-              <option value="cistern_20" ${this.state.mixedPlan.controls[roofId] === 'cistern_20' ? 'selected' : ''}>20 m³ ($28k)</option>
-              <option value="cistern_40" ${this.state.mixedPlan.controls[roofId] === 'cistern_40' ? 'selected' : ''}>40 m³ ($46k)</option>
-              <option value="cistern_80" ${this.state.mixedPlan.controls[roofId] === 'cistern_80' ? 'selected' : ''}>2×40 m³ ($84k)</option>
+              <option value="cistern_20" ${this.state.mixedPlan.controls[roofId] === 'cistern_20' ? 'selected' : ''}>20,000 L capacity ($28k)</option>
+              <option value="cistern_40" ${this.state.mixedPlan.controls[roofId] === 'cistern_40' ? 'selected' : ''}>40,000 L capacity ($46k)</option>
+              <option value="cistern_80" ${this.state.mixedPlan.controls[roofId] === 'cistern_80' ? 'selected' : ''}>80,000 L capacity ($84k)</option>
             </select></div>`
           : '';
 
@@ -1342,21 +1364,22 @@ export class CatchmentShiftApp {
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
         <div class="flow-box">
-          <div class="drawer-row"><strong>Step flow</strong><span>${snap.generatedM3.toFixed(1)} m³ runoff</span></div>
+          <div class="drawer-row"><strong>Step runoff generated</strong><span>${formatLitres(snap.generatedM3)}</span></div>
           <div class="flow-bar">
             <div style="width:${capW.toFixed(1)}%;background:var(--teal)"></div>
             <div style="width:${bypW.toFixed(1)}%;background:var(--amber)"></div>
             <div style="width:${ovfW.toFixed(1)}%;background:var(--amber-dark)"></div>
           </div>
           <div class="flow-legend">
-            <span>Stored <strong>${snap.endStoredM3.toFixed(1)}/${snap.capacityM3} m³</strong></span>
-            <span>Reused <strong>${snap.reusedNowM3.toFixed(1)} m³</strong></span>
-            <span>Free <strong>${snap.freeCapacityM3.toFixed(1)} m³</strong></span>
+            <span>Stored <strong>${formatLitreCountRounded(snap.endStoredM3, 1000)} of ${formatLitres(snap.capacityM3)}</strong></span>
+            <span>Reused between storms <strong>${formatLitres(snap.reusedNowM3)}</strong></span>
+            <span>Room left <strong>${formatLitresRounded(snap.freeCapacityM3, 1000)}</strong></span>
           </div>
+          <div class="drawer-row"><strong>Water that overflowed</strong><span>${snap.overflowNowM3 > 0 ? `${formatLitres(snap.overflowNowM3)} overflowed` : 'None overflowed'}</span></div>
         </div>
         ${ctrlRow}
         <div class="drawer-row"><label>Connected</label><input id="dr-share" type="range" min="0" max="100" step="1" value="${Math.round(site.connectableShare * 100)}" /><strong>${Math.round(site.connectableShare * 100)}%</strong></div>
-        <div class="drawer-row"><label>Reuse</label><input id="dr-reuse" type="range" min="0" max="10" step="0.5" value="${site.dailyReuseM3}" /><strong>${site.dailyReuseM3.toFixed(1)} m³/d</strong></div>
+        <div class="drawer-row"><label>Daily reuse</label><input id="dr-reuse" type="range" min="0" max="10000" step="500" value="${cubicMetresToLitres(site.dailyReuseM3)}" /><strong>${formatLitres(site.dailyReuseM3)}/day</strong></div>
         <label class="drawer-row" style="justify-content:flex-start;cursor:pointer;"><input id="dr-avail" type="checkbox" ${site.available ? 'checked' : ''} /><span>Available for installation</span></label>
         <div class="drawer-note"><em>${site.unknownsNote}</em></div>
       `;
@@ -1374,7 +1397,7 @@ export class CatchmentShiftApp {
       });
       this.inspectorDrawerEl.querySelector('#dr-reuse')?.addEventListener('input', (e) => {
         this.invalidateOptimizerSearch();
-        this.state.sites = { ...this.state.sites, [roofId]: { ...site, dailyReuseM3: Number((e.target as HTMLInputElement).value) } };
+        this.state.sites = { ...this.state.sites, [roofId]: { ...site, dailyReuseM3: litresToCubicMetres(Number((e.target as HTMLInputElement).value)) } };
         this.updateUI();
       });
       this.inspectorDrawerEl.querySelector('#dr-avail')?.addEventListener('change', (e) => {
@@ -1494,8 +1517,8 @@ export class CatchmentShiftApp {
           <button type="button" id="adv-3tank" class="btn ${this.state.planMode === 'teaching_3tank' ? 'btn--active' : ''}">3-Tank mode</button>
           <button type="button" id="adv-mixed" class="btn ${this.state.planMode === 'mixed_budget' ? 'btn--active' : ''}">Mixed budget</button>
         </div>
-        <div class="drawer-row"><label>Roof B reuse</label><input id="adv-b-reuse" type="range" min="0" max="10" step="0.5" value="${this.state.sites.B.dailyReuseM3}" /><strong>${this.state.sites.B.dailyReuseM3.toFixed(1)} m³/d</strong></div>
-        <div class="drawer-note"><em>Winner flips when Roof B reuse exceeds ${thresh.dWinMaxDailyM3.toFixed(1)} m³/day.</em></div>
+        <div class="drawer-row"><label>Roof B daily reuse</label><input id="adv-b-reuse" type="range" min="0" max="10000" step="500" value="${cubicMetresToLitres(this.state.sites.B.dailyReuseM3)}" /><strong>${formatLitres(this.state.sites.B.dailyReuseM3)}/day</strong></div>
+        <div class="drawer-note"><em>Winner flips when Roof B reuse exceeds ${formatLitres(thresh.dWinMaxDailyM3)}/day.</em></div>
         <div class="drawer-row"><label>Budget</label><input id="adv-budget" type="range" min="50000" max="220000" step="10000" value="${this.state.budgetUsd}" /><strong>$${(this.state.budgetUsd / 1000).toFixed(0)}k</strong></div>
         <div>Upfront est: <strong>$${(curSim.upfrontEstimateUsd / 1000).toFixed(0)}k</strong> · Upkeep: <em>~$${curSim.annualOmEstimateUsd.toLocaleString()}/yr</em></div>
         <div class="drawer-row">
@@ -1514,7 +1537,7 @@ export class CatchmentShiftApp {
       });
       this.utilityDrawerEl.querySelector('#adv-b-reuse')?.addEventListener('input', (e) => {
         this.invalidateOptimizerSearch();
-        this.state.sites = { ...this.state.sites, B: { ...this.state.sites.B, dailyReuseM3: Number((e.target as HTMLInputElement).value) } };
+        this.state.sites = { ...this.state.sites, B: { ...this.state.sites.B, dailyReuseM3: litresToCubicMetres(Number((e.target as HTMLInputElement).value)) } };
         this.updateUI();
       });
       this.utilityDrawerEl.querySelector('#adv-budget')?.addEventListener('input', (e) => {
@@ -1550,7 +1573,7 @@ export class CatchmentShiftApp {
         ? 'Lowest modeled runoff to the outlet among feasible layouts; ties favor reuse, then lower cost.'
         : this.optimizerGoal === 'most_reused'
           ? 'Highest modeled reuse among feasible layouts; ties favor lower outlet runoff, then lower cost.'
-          : `Lowest upfront cost among layouts that reduce outlet runoff by at least ${this.optimizerTargetM3.toFixed(0)} m³.`;
+          : `Lowest upfront cost among layouts that reduce runoff reaching the drain by at least ${formatLitres(this.optimizerTargetM3)}.`;
 
       this.utilityDrawerEl.innerHTML = `
         <div class="drawer-head">
@@ -1564,8 +1587,8 @@ export class CatchmentShiftApp {
             <option value="cost_target" ${this.optimizerGoal === 'cost_target' ? 'selected' : ''}>Lowest upfront cost to hit a runoff-reduction target</option>
           </select>
         </label>
-        ${this.optimizerGoal === 'cost_target' ? `<label class="optimizer-field">Runoff reduction target
-          <span class="optimizer-input-unit"><input id="optimizer-target" type="number" min="0" step="1" value="${this.optimizerTargetM3}" /><span>m³ less at outlet</span></span>
+        ${this.optimizerGoal === 'cost_target' ? `<label class="optimizer-field">How much less water should reach the drain?
+          <span class="optimizer-input-unit"><input id="optimizer-target" type="number" min="0" step="1000" value="${cubicMetresToLitres(this.optimizerTargetM3)}" /><span>L less runoff reaching drain</span></span>
         </label>` : ''}
         <label class="optimizer-field">Upfront budget
           <span class="optimizer-budget-value">$${this.state.budgetUsd.toLocaleString()}</span>
@@ -1579,15 +1602,15 @@ export class CatchmentShiftApp {
             ${this.optimizerShowSkeleton ? `<div class="optimizer-skeleton-card" aria-hidden="true"><i></i><i></i><div><i></i><i></i><i></i></div></div>` : ''}
           </div>` : ''}
         ${this.optimizerError ? `<div class="optimizer-warning" role="alert">${this.optimizerError}</div>` : ''}
-        ${this.optimizerResult && !winner ? `<div class="optimizer-warning" role="status">No layout meets that target within the selected budget. The maximum modeled reduction is ${this.optimizerResult.maximumRunoffReductionM3.toFixed(1)} m³.</div>` : ''}
+        ${this.optimizerResult && !winner ? `<div class="optimizer-warning" role="status">No layout meets that target within the selected budget. The maximum modeled runoff reduction is ${formatLitres(this.optimizerResult.maximumRunoffReductionM3)}.</div>` : ''}
         ${winner && this.optimizerResult ? `
           <section class="optimizer-result" aria-live="polite">
             <div class="optimizer-result-kicker">Best of the modeled options evaluated · ${this.optimizerResult.testedCount.toLocaleString()} plans</div>
-            <h3>${this.optimizerGoal === 'least_runoff' ? `${this.optimizerResult.runoffReductionM3?.toFixed(1)} m³ less runoff to the outlet` : this.optimizerGoal === 'most_reused' ? `${winner.totalReusedM3.toFixed(1)} m³ water reused` : `Target met: ${this.optimizerResult.runoffReductionM3?.toFixed(1)} m³ less runoff`}</h3>
+            <h3>${this.optimizerGoal === 'least_runoff' ? `${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)} less runoff reaching the drain` : this.optimizerGoal === 'most_reused' ? `${formatLitres(winner.totalReusedM3)} water reused` : `Target met: ${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)} less runoff reaching the drain`}</h3>
             <div class="optimizer-metrics">
               <div><span>Upfront cost</span><strong>$${winner.upfrontEstimateUsd.toLocaleString()}</strong></div>
-              <div><span>Runoff reduction</span><strong>${this.optimizerResult.runoffReductionM3?.toFixed(1)} m³</strong></div>
-              <div><span>Water reused</span><strong>${winner.totalReusedM3.toFixed(1)} m³</strong></div>
+              <div><span>Runoff reduction</span><strong>${formatLitres(this.optimizerResult.runoffReductionM3 ?? 0)}</strong></div>
+              <div><span>Water reused</span><strong>${formatLitres(winner.totalReusedM3)}</strong></div>
             </div>
             <div><strong>Recommended placements:</strong> ${placements.join(' · ') || 'No retrofit'}</div>
             <p>${reason}</p>
@@ -1602,7 +1625,7 @@ export class CatchmentShiftApp {
         this.updateUI();
       });
       this.utilityDrawerEl.querySelector('#optimizer-target')?.addEventListener('change', (event) => {
-        this.optimizerTargetM3 = Math.max(0, Number((event.target as HTMLInputElement).value));
+        this.optimizerTargetM3 = litresToCubicMetres(Math.max(0, Number((event.target as HTMLInputElement).value)));
         this.invalidateOptimizerSearch();
         this.updateUI();
       });
@@ -1664,13 +1687,13 @@ export class CatchmentShiftApp {
           <button type="button" id="ut-close" class="close-btn">×</button>
         </div>
         <table class="lb-table">
-          <thead><tr><th>Plan</th><th>m³ less runoff to outlet</th><th>Water reused</th><th>Runoff to outlet</th></tr></thead>
+          <thead><tr><th>Plan</th><th>Runoff reduction</th><th>Water reused</th><th>Runoff reaching drain</th></tr></thead>
           <tbody>
             ${rows
               .map((r) => {
                 const reduction = Math.max(0, rows[0].sim.totalOutletM3 - r.sim.totalOutletM3);
                 const isBest = Math.abs(r.sim.totalOutletM3 - minOut) < 0.05;
-                return `<tr class="${isBest ? 'lb-best' : ''}"><td>${r.name}</td><td>${reduction.toFixed(0)} m³ less</td><td>${r.sim.totalReusedM3.toFixed(0)} m³</td><td>${r.sim.totalOutletM3.toFixed(0)} m³</td></tr>`;
+                return `<tr class="${isBest ? 'lb-best' : ''}"><td>${r.name}</td><td>${formatLitres(reduction)} less runoff reaching drain</td><td>${formatLitres(r.sim.totalReusedM3)} reused</td><td>${formatLitres(r.sim.totalOutletM3)} runoff</td></tr>`;
               })
               .join('')}
           </tbody>

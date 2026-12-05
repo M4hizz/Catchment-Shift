@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RAINFALL_DATASETS } from '../data/rainfall';
+import { formatLitres, litresToCubicMetres } from '../data/volume';
 import {
   createDefaultSiteConfigs,
   findRoofBReuseThreshold,
@@ -25,6 +26,7 @@ describe('persistent multi-storm drainage network', () => {
     expect(simCD.dryGapReusedM3).toBeCloseTo(4, 4);
     expect(simCD.storm2CaptureM3).toBeCloseTo(4, 4);
     expect(simCD.totalCapturedOnceM3).toBeCloseTo(124, 4);
+    expect(formatLitres(simCD.totalCapturedOnceM3)).toBe('124,000 L');
     expect(simCD.waterBalanceErrorM3).toBeLessThan(1e-9);
 
     const simCB = simulateNetwork(
@@ -37,6 +39,7 @@ describe('persistent multi-storm drainage network', () => {
     expect(simCB.dryGapReusedM3).toBeCloseTo(24, 4);
     expect(simCB.storm2CaptureM3).toBeCloseTo(27.982, 3);
     expect(simCB.totalCapturedOnceM3).toBeCloseTo(144, 4);
+    expect(formatLitres(simCB.totalCapturedOnceM3)).toBe('144,000 L');
     expect(simCB.waterBalanceErrorM3).toBeLessThan(1e-9);
     expect(simCB.steps[1].routes.some((route) => route.id === 'route-B-reuse' && route.volumeM3 === 24)).toBe(true);
 
@@ -101,12 +104,15 @@ describe('persistent multi-storm drainage network', () => {
     const leastRunoff = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'least_runoff', null, (count) => onProgress.push(count));
     const mostReused = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'most_reused', null);
     const costTarget = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'cost_target', 1);
+    const oldTargetRecommendation = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'cost_target', 25);
+    const litreTargetRecommendation = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'cost_target', litresToCubicMetres(25000));
     const impossible = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'cost_target', 100000);
 
     expect(leastRunoff.winner?.upfrontEstimateUsd).toBeLessThanOrEqual(80000);
     expect(mostReused.winner?.upfrontEstimateUsd).toBeLessThanOrEqual(80000);
     expect(costTarget.winner?.upfrontEstimateUsd).toBeLessThanOrEqual(80000);
     expect(costTarget.runoffReductionM3).toBeGreaterThanOrEqual(1);
+    expect(litreTargetRecommendation).toEqual(oldTargetRecommendation);
     expect(impossible.winner).toBeNull();
     expect(impossible.runoffReductionM3).toBeNull();
     expect(impossible.maximumRunoffReductionM3).toBeLessThan(100000);

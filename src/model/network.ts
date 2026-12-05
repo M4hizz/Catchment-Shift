@@ -157,8 +157,8 @@ export const CONTROL_CATALOG: Record<ControlOptionId, ControlSpec> = {
   },
   cistern_20: {
     id: 'cistern_20',
-    label: '20 m³ Cistern',
-    shortLabel: '20 m³',
+    label: '20,000 L capacity cistern',
+    shortLabel: '20,000 L tank',
     capacityM3: 20,
     upfrontEstimateUsd: 28000,
     annualOmEstimateUsd: 650,
@@ -166,8 +166,8 @@ export const CONTROL_CATALOG: Record<ControlOptionId, ControlSpec> = {
   },
   cistern_40: {
     id: 'cistern_40',
-    label: '40 m³ Cistern',
-    shortLabel: '40 m³',
+    label: '40,000 L capacity cistern',
+    shortLabel: '40,000 L tank',
     capacityM3: 40,
     upfrontEstimateUsd: 46000,
     annualOmEstimateUsd: 850,
@@ -175,8 +175,8 @@ export const CONTROL_CATALOG: Record<ControlOptionId, ControlSpec> = {
   },
   cistern_80: {
     id: 'cistern_80',
-    label: '2 × 40 m³ Cisterns (80 m³)',
-    shortLabel: '2×40 m³',
+    label: '80,000 L capacity cistern system',
+    shortLabel: '80,000 L tank',
     capacityM3: 80,
     upfrontEstimateUsd: 84000,
     annualOmEstimateUsd: 1400,
@@ -211,7 +211,7 @@ export const DEFAULT_DAILY_REUSE_M3: Record<RoofId, number> = {
 
 export const SITE_UNKNOWNS_NOTES: Record<RoofId, string> = {
   A: 'Unverified downspout split (20% assumed); private lot ownership.',
-  B: 'Confirm indoor non-potable reuse demand (6 m³/day assumed); check utility clearance.',
+  B: 'Confirm indoor non-potable reuse demand (6,000 L/day assumed); check utility clearance.',
   C: 'Verify whether 85% of roof drains to south corridor; no indoor reuse assumed.',
   D: 'Check loading-bay setback and buried storm lateral before cistern siting.',
 };

@@ -5,6 +5,7 @@ import type {
   Ring2D,
 } from '../data/geometryLoader';
 import type { RoofId } from '../data/scenario';
+import { formatLitreCount, formatLitres } from '../data/volume';
 import { type TankAssignment, type TankRole } from '../model/catchment';
 import {
   type DrainagePointId,
@@ -1009,7 +1010,7 @@ export class DrainageNeighborhoodCanvas {
       ctx.fillStyle = selected ? '#ffffff' : '#334155';
       ctx.fillRect(x - 3, y - 3, 6, 6);
 
-      const label = `${pt.title} · ${pt.vol.toFixed(0)} m³`;
+      const label = `${pt.title} · ${formatLitres(pt.vol, true)} to drain`;
       ctx.font = '700 10.5px system-ui, -apple-system, sans-serif';
       const lw = ctx.measureText(label).width + 12;
       const lx =
@@ -1089,12 +1090,12 @@ export class DrainageNeighborhoodCanvas {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
         ctx.fillStyle = snap.overflowNowM3 > 0.05 && state.stepProgress > 0.05 ? '#a85605' : '#164e63';
-        ctx.fillText(`${stored.toFixed(0)} / ${cap} m³${snap.overflowNowM3 > 0.05 && state.stepProgress > 0.05 ? ' · spill' : ''}`, rx, ry - 15);
+        ctx.fillText(`${formatLitreCount(stored, true)} of ${formatLitres(cap, true)} stored${snap.overflowNowM3 > 0.05 && state.stepProgress > 0.05 ? ' · overflowed' : ''}`, rx, ry - 15);
       }
 
       // Spotlight badge during dry gap placed left of B so it never touches C's tray
       if (state.dryGapSpotlight && snap.reusedNowM3 > 0.05) {
-        const badge = `${snap.reusedNowM3.toFixed(0)} m³ reused`;
+        const badge = `${formatLitres(snap.reusedNowM3, true)} reused`;
         ctx.font = '800 11px system-ui, -apple-system, sans-serif';
         const bw = ctx.measureText(badge).width + 14;
         const bx = Math.max(8, Math.min(vp.width - bw - 8, rx - bw - 22));
@@ -1250,7 +1251,7 @@ export class DrainageNeighborhoodCanvas {
     ctx.font = `700 8px ${MONO_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(count === 2 ? '2×40m³' : '1×40m³', cx, y + h - 6.5);
+    ctx.fillText(count === 2 ? '2×40k L' : '1×40k L', cx, y + h - 6.5);
     ctx.restore();
   }
 

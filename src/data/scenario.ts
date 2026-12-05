@@ -63,7 +63,7 @@ export const BRAMPTON_ROOFS: readonly RoofScenarioConfig[] = [
     defaultConnectableShare: 0.3,
     defaultDailyReuseM3: 6.0,
     schematicHeightM: 8.5,
-    unknownsNote: 'Confirm indoor non-potable reuse demand (6 m³/day assumed); check utility clearance.',
+    unknownsNote: 'Confirm indoor non-potable reuse demand (6,000 L/day assumed); check utility clearance.',
   },
   {
     id: 'C',
@@ -106,7 +106,7 @@ export const OAKVILLE_ROOFS: readonly RoofScenarioConfig[] = [
     defaultConnectableShare: 0.7,
     defaultDailyReuseM3: 5.5,
     schematicHeightM: 7.5,
-    unknownsNote: 'Confirm indoor wash/process reuse (5.5 m³/day assumed) and pad clearance.',
+    unknownsNote: 'Confirm indoor wash/process reuse (5,500 L/day assumed) and pad clearance.',
   },
   {
     id: 'C',
