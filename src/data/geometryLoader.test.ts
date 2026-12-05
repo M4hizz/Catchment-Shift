@@ -22,6 +22,9 @@ describe('geometryLoader', () => {
     expect(oakville.viewLabel).toBe('Real Oakville building footprints');
     expect(oakville.contextStreets.length).toBeGreaterThan(0);
     expect(oakville.footprints.A.ringsMeters[0].length).toBeGreaterThanOrEqual(4);
+    expect(oakville.blockDrainage.southBasinLabel).toBe('Modeled drainage');
+    expect(oakville.blockDrainage.southBasinElevM).toBeNull();
+    expect(oakville.blockDrainage.northOutletElevM).toBeNull();
   });
 
   it('falls back to area-proportional schematic view when polygons are unavailable', () => {

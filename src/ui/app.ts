@@ -17,7 +17,6 @@ import {
   RAIN_GARDEN_SPEC,
   createDefaultSiteConfigs,
   findRoofBReuseThreshold,
-  formatPlanLabel,
   optimizeMixedRetrofit,
   simulateNetwork,
   tankAssignmentToPlan,
@@ -25,6 +24,8 @@ import {
   type DrainagePointId,
   type RetrofitPlan,
   type RouteFlowRecord,
+  type PlanSearchGoal,
+  type PlanSearchResult,
   type SimulationSummary,
   type SiteConfig,
 } from '../model/network';
@@ -40,7 +41,7 @@ import {
 type TopMode = 'compare' | 'trace';
 type PlanMode = 'teaching_3tank' | 'mixed_budget';
 type MobileActiveSide = 'left' | 'right';
-type UtilityPanel = 'key' | 'advanced' | 'leaderboard' | null;
+type UtilityPanel = 'key' | 'advanced' | 'leaderboard' | 'optimizer' | null;
 
 type InspectorSelection =
   | { readonly kind: 'roof'; readonly roofId: RoofId }
@@ -66,6 +67,7 @@ interface AppState {
   // Timeline & Rainfall
   rainfallDatasetId: RainfallPeriodId;
   stepIndex: number;
+  stepProgress: number;
   isPlaying: boolean;
   pausedBeforeStorm2: boolean;
   traceRainfallMm: number;
@@ -74,6 +76,7 @@ interface AppState {
   camera: CameraState;
   mobileSide: MobileActiveSide;
   utilityPanel: UtilityPanel;
+  showTerrain: boolean;
 
   // Selection & Interactions
   selectedOutletId: DrainagePointId;
@@ -107,12 +110,25 @@ export class CatchmentShiftApp {
   private leftCanvasEl!: HTMLCanvasElement;
   private rightCanvasEl!: HTMLCanvasElement;
 
-  private replayTimerId: number | null = null;
+  private replayRafId: number | null = null;
+  private replayStartedAt = 0;
+  private replayStartProgress = 0;
   private moveRafId: number | null = null;
   private pointerDownPos: { x: number; y: number } | null = null;
   private panOrigin: { startX: number; startY: number; panX: number; panY: number } | null = null;
   private activePointers = new Map<number, { x: number; y: number }>();
   private lastPinchDist: number | null = null;
+  private optimizerWorker: Worker | null = null;
+  private optimizerRequestId = 0;
+  private optimizerLoading = false;
+  private optimizerShowSkeleton = false;
+  private optimizerTestedCount = 0;
+  private optimizerResult: PlanSearchResult | null = null;
+  private optimizerPreview: SimulationSummary | null = null;
+  private optimizerGoal: PlanSearchGoal = 'least_runoff';
+  private optimizerTargetM3 = 25;
+  private optimizerSkeletonTimer: number | null = null;
+  private optimizerError: string | null = null;
 
   private modeCompareBtn!: HTMLButtonElement;
   private modeTraceBtn!: HTMLButtonElement;
@@ -152,12 +168,14 @@ export class CatchmentShiftApp {
       },
       rainfallDatasetId: 'two_storm_teaching',
       stepIndex: 0,
+      stepProgress: 1,
       isPlaying: false,
       pausedBeforeStorm2: false,
       traceRainfallMm: 10,
       camera: { ...DEFAULT_CAMERA },
       mobileSide: 'right',
       utilityPanel: null,
+      showTerrain: false,
       selectedOutletId: 'CB-61879',
       selection: null,
       hoveredRoofId: null,
@@ -207,7 +225,10 @@ export class CatchmentShiftApp {
               </select>
             </label>
 
+            <label class="terrain-toggle"><input id="terrain-toggle" type="checkbox" /> Terrain</label>
+
             <button type="button" id="btn-compare-other" class="btn btn--ghost">Compare other plans</button>
+            <button type="button" id="btn-find-best-plan" class="btn btn--primary">Find best plan</button>
             <button type="button" id="btn-key" class="btn btn--ghost">Map key &amp; data</button>
             <button type="button" id="btn-advanced" class="btn">Advanced settings</button>
           </div>
@@ -219,6 +240,9 @@ export class CatchmentShiftApp {
         </section>
 
         <main class="workspace">
+          <div class="phase-ruler" aria-label="Storm sequence">
+            <span>Storm 1</span><i></i><span>Dry gap</span><i></i><span>Storm 2</span>
+          </div>
           <div id="maps-row" class="maps-row maps-row--dual">
             <article id="left-card" class="map-card">
               <div class="canvas-wrap">
@@ -258,6 +282,10 @@ export class CatchmentShiftApp {
     this.compareOtherBtn = this.root.querySelector('#btn-compare-other')!;
     this.keyBtn = this.root.querySelector('#btn-key')!;
     this.advBtn = this.root.querySelector('#btn-advanced')!;
+    this.root.querySelector<HTMLInputElement>('#terrain-toggle')!.addEventListener('change', (event) => {
+      this.state.showTerrain = (event.target as HTMLInputElement).checked;
+      this.renderMaps();
+    });
 
     this.heroBarEl = this.root.querySelector('#hero-bar')!;
     this.timelineBarEl = this.root.querySelector('#timeline-bar')!;
@@ -568,6 +596,7 @@ export class CatchmentShiftApp {
 
     this.modeTraceBtn.addEventListener('click', () => {
       this.stopReplayTimer();
+      this.invalidateOptimizerSearch();
       this.state.mode = 'trace';
       this.state.armedMove = null;
       this.updateUI();
@@ -576,6 +605,7 @@ export class CatchmentShiftApp {
 
     this.citySelect.addEventListener('change', () => {
       this.stopReplayTimer();
+      this.invalidateOptimizerSearch();
       const cityId = this.citySelect.value as CityId;
       this.state.cityId = cityId;
       this.geometry = loadCityGeometry(cityId);
@@ -585,6 +615,7 @@ export class CatchmentShiftApp {
       this.state.userAssignment = { primary: 'C', secondary: 'B' };
       this.state.undoStack = [];
       this.state.stepIndex = 0;
+      this.state.stepProgress = 1;
       this.state.pausedBeforeStorm2 = false;
       this.state.camera = { ...DEFAULT_CAMERA };
       this.state.selection = null;
@@ -594,8 +625,10 @@ export class CatchmentShiftApp {
 
     this.rainSelect.addEventListener('change', () => {
       this.stopReplayTimer();
+      this.invalidateOptimizerSearch();
       this.state.rainfallDatasetId = this.rainSelect.value as RainfallPeriodId;
       this.state.stepIndex = 0;
+      this.state.stepProgress = 1;
       this.state.pausedBeforeStorm2 = false;
       this.updateUI();
     });
@@ -613,6 +646,14 @@ export class CatchmentShiftApp {
     this.compareOtherBtn.addEventListener('click', () => {
       this.state.utilityPanel = this.state.utilityPanel === 'leaderboard' ? null : 'leaderboard';
       this.updateUI();
+    });
+
+    this.root.querySelector('#btn-find-best-plan')?.addEventListener('click', () => {
+      this.state.mode = 'compare';
+      this.state.planMode = 'mixed_budget';
+      this.state.utilityPanel = this.state.utilityPanel === 'optimizer' ? null : 'optimizer';
+      this.updateUI();
+      this.triggerResize();
     });
 
     this.root.querySelectorAll<HTMLButtonElement>('.zoom-btn').forEach((btn) => {
@@ -642,7 +683,7 @@ export class CatchmentShiftApp {
 
   private startRoutePulse(): void {
     const tick = () => {
-      if (this.state.mode === 'trace' || this.state.isPlaying) {
+      if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches && (this.state.mode === 'trace' || this.state.isPlaying)) {
         this.renderMaps();
       }
       requestAnimationFrame(tick);
@@ -744,11 +785,26 @@ export class CatchmentShiftApp {
   }
 
   private stopReplayTimer(): void {
-    if (this.replayTimerId !== null) {
-      window.clearTimeout(this.replayTimerId);
-      this.replayTimerId = null;
+    if (this.replayRafId !== null) {
+      cancelAnimationFrame(this.replayRafId);
+      this.replayRafId = null;
     }
     this.state.isPlaying = false;
+  }
+
+  private invalidateOptimizerSearch(clearResult = true): void {
+    this.optimizerRequestId += 1;
+    this.optimizerLoading = false;
+    this.optimizerShowSkeleton = false;
+    this.optimizerError = null;
+    if (this.optimizerSkeletonTimer !== null) {
+      window.clearTimeout(this.optimizerSkeletonTimer);
+      this.optimizerSkeletonTimer = null;
+    }
+    if (clearResult) {
+      this.optimizerResult = null;
+      this.optimizerPreview = null;
+    }
   }
 
   private togglePlay(): void {
@@ -758,19 +814,45 @@ export class CatchmentShiftApp {
       return;
     }
     const ds = RAINFALL_DATASETS[this.state.rainfallDatasetId];
-    if (this.state.stepIndex >= ds.steps.length - 1) {
+    if (this.state.pausedBeforeStorm2) {
+      this.state.stepIndex = Math.min(ds.steps.length - 1, this.state.stepIndex + 1);
+      this.state.stepProgress = 0;
+    } else if (this.state.stepIndex >= ds.steps.length - 1) {
       this.state.stepIndex = 0;
+      this.state.stepProgress = 0;
+    } else if (this.state.stepProgress >= 1) {
+      this.state.stepProgress = 0;
     }
     this.state.pausedBeforeStorm2 = false;
     this.state.isPlaying = true;
     this.updateUI();
+    this.replayStartedAt = performance.now();
+    this.replayStartProgress = this.state.stepProgress;
     this.scheduleNextTick();
   }
 
   private scheduleNextTick(): void {
     if (!this.state.isPlaying) return;
     const ds = RAINFALL_DATASETS[this.state.rainfallDatasetId];
-    this.replayTimerId = window.setTimeout(() => {
+    const tick = (now: number) => {
+      if (!this.state.isPlaying) return;
+      const progress = Math.min(1, this.replayStartProgress + (now - this.replayStartedAt) / 1400);
+      this.state.stepProgress = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? progress >= 1 ? 1 : this.replayStartProgress
+        : progress;
+      this.renderMaps();
+      if (this.state.stepProgress < 1) {
+        this.replayRafId = requestAnimationFrame(tick);
+        return;
+      }
+      this.replayRafId = null;
+      const step = ds.steps[this.state.stepIndex];
+      if (step.phase === 'dry' && this.state.stepIndex + 1 < ds.steps.length && ds.steps[this.state.stepIndex + 1].phase === 'storm2') {
+        this.state.isPlaying = false;
+        this.state.pausedBeforeStorm2 = true;
+        this.updateUI();
+        return;
+      }
       const nextIdx = this.state.stepIndex + 1;
       if (nextIdx >= ds.steps.length) {
         this.state.isPlaying = false;
@@ -778,17 +860,13 @@ export class CatchmentShiftApp {
         return;
       }
       this.state.stepIndex = nextIdx;
-      const step = ds.steps[nextIdx];
-      // Pause during the dry gap before Storm 2 so tank drainage & 24 m³ reused are clearly visible
-      if (step.phase === 'dry' && nextIdx + 1 < ds.steps.length && ds.steps[nextIdx + 1].phase === 'storm2') {
-        this.state.isPlaying = false;
-        this.state.pausedBeforeStorm2 = true;
-        this.updateUI();
-        return;
-      }
+      this.state.stepProgress = 0;
       this.updateUI();
+      this.replayStartedAt = performance.now();
+      this.replayStartProgress = 0;
       this.scheduleNextTick();
-    }, 1100);
+    };
+    this.replayRafId = requestAnimationFrame(tick);
   }
 
   private buildHoverTooltip(
@@ -814,12 +892,12 @@ export class CatchmentShiftApp {
         canvasSide,
         x,
         y,
-        text: `Roof ${hit.roofId} · ${site.areaM2.toLocaleString()} m² (~${fp.schematicHeightM.toFixed(1)} m)${storageTxt}`,
+        text: `Roof ${hit.roofId} · ${site.areaM2.toLocaleString()} m² · visual height ~${fp.schematicHeightM.toFixed(1)} m${storageTxt}`,
       };
     }
     if (hit.kind === 'outlet') {
       const vol = hit.outletId === 'CB-61879' ? step.southBasinVolumeM3 : step.northOutletVolumeM3;
-      const name = hit.outletId === 'CB-61879' ? 'Catch Basin CB-61879' : 'Modeled Outlet O-NE';
+      const name = hit.outletId === 'CB-61879' ? this.geometry.blockDrainage.southBasinLabel : this.geometry.blockDrainage.northOutletLabel;
       return { canvasSide, x, y, text: `${name} · ${vol.toFixed(1)} m³ reaching drain` };
     }
     if (hit.kind === 'garden') {
@@ -874,18 +952,18 @@ export class CatchmentShiftApp {
     if (this.state.planMode === 'teaching_3tank') {
       const userAssign = this.reconcileUserAssignment() ?? { primary: 'C', secondary: 'B' };
       return {
-        leftLabel: 'Reference (C×2 + D×1)',
-        rightLabel: `Your plan (${userAssign.primary}×2 + ${userAssign.secondary}×1)`,
+        leftLabel: `Layout 1 (${`C×2 + D×1`})`,
+        rightLabel: `Layout 2 (${userAssign.primary}×2 + ${userAssign.secondary}×1)`,
         leftPlan: tankAssignmentToPlan({ primary: 'C', secondary: 'D' }),
         rightPlan: tankAssignmentToPlan(userAssign),
       };
     }
 
     return {
-      leftLabel: 'Baseline (No retrofit)',
-      rightLabel: `Your Retrofit (${formatPlanLabel(this.state.mixedPlan)})`,
+      leftLabel: 'Existing block',
+      rightLabel: 'Proposed retrofit',
       leftPlan: { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false } as RetrofitPlan,
-      rightPlan: this.state.mixedPlan,
+      rightPlan: this.optimizerPreview?.plan ?? this.state.mixedPlan,
     };
   }
 
@@ -897,6 +975,7 @@ export class CatchmentShiftApp {
     this.keyBtn.classList.toggle('btn--active', this.state.utilityPanel === 'key');
     this.advBtn.classList.toggle('btn--active', this.state.utilityPanel === 'advanced');
     this.compareOtherBtn.classList.toggle('btn--active', this.state.utilityPanel === 'leaderboard');
+    this.root.querySelector('#btn-find-best-plan')?.classList.toggle('btn--active', this.state.utilityPanel === 'optimizer');
 
     const isDual = this.state.mode === 'compare';
     this.mapsRowEl.classList.toggle('maps-row--dual', isDual);
@@ -928,7 +1007,7 @@ export class CatchmentShiftApp {
       const step = sim.steps[0];
       const isSouth = this.state.selectedOutletId === 'CB-61879';
       const vol = isSouth ? step.southBasinVolumeM3 : step.northOutletVolumeM3;
-      const label = isSouth ? 'Catch Basin CB-61879' : 'Modeled Outlet O-NE';
+      const label = isSouth ? this.geometry.blockDrainage.southBasinLabel : this.geometry.blockDrainage.northOutletLabel;
       const area = isSouth
         ? this.state.sites.B.areaM2 + this.state.sites.C.areaM2 + this.state.sites.D.areaM2 + 6400
         : this.state.sites.A.areaM2 + this.state.sites.B.areaM2 + this.state.sites.C.areaM2 + this.state.sites.D.areaM2 + 6400;
@@ -948,20 +1027,38 @@ export class CatchmentShiftApp {
     const rightSim = simulateNetwork(this.state.sites, active.rightPlan, ds, this.state.gardenAvailable);
     const leftStep = leftSim.steps[stepIdx];
     const rightStep = rightSim.steps[stepIdx];
-    const diff = rightStep.cumulativeCapturedOnceM3 - leftStep.cumulativeCapturedOnceM3;
+    const isThreeTank = this.state.planMode === 'teaching_3tank';
+    const diff = isThreeTank
+      ? rightStep.cumulativeCapturedOnceM3 - leftStep.cumulativeCapturedOnceM3
+      : leftStep.cumulativeOutletM3 - rightStep.cumulativeOutletM3;
     const sign = diff >= 0 ? '+' : '−';
     const numClass = diff >= 0 ? 'hero-number' : 'hero-number hero-number--amber';
 
     const cityLabel = CITIES[this.state.cityId].name;
+    const phase = ds.steps[stepIdx].phase;
+    const phaseLabel = phase === 'dry' ? 'Dry gap' : phase === 'storm1' ? 'Storm 1' : phase === 'storm2' ? 'Storm 2' : 'Storm 3';
+    const remainingStorage = (step: typeof leftStep): number =>
+      Object.values(step.sites).reduce((sum, site) => sum + site.freeCapacityM3, 0) +
+      Math.max(0, step.garden.capacityM3 - step.garden.endStoredM3);
     const phaseNote = this.state.pausedBeforeStorm2
-      ? 'Dry gap paused — Roof B reuses stored water, freeing tank space for Storm 2'
-      : `${cityLabel} (${CITIES[this.state.cityId].blockLabel}) · <em>Assumed connections &amp; reuse</em>`;
+      ? `Room left before Storm 2: ${remainingStorage(leftStep).toFixed(0)} m³ in ${isThreeTank ? 'Layout 1' : 'Existing block'} · ${remainingStorage(rightStep).toFixed(0)} m³ in ${isThreeTank ? 'Layout 2' : 'Proposed retrofit'}`
+      : `${cityLabel} (${CITIES[this.state.cityId].blockLabel}) · ${phaseLabel} cumulative`;
+    const headline = isThreeTank
+      ? diff >= 0
+        ? `Layout 2 is ahead by ${Math.abs(diff).toFixed(1)} m³ captured`
+        : `Layout 1 is ahead by ${Math.abs(diff).toFixed(1)} m³ captured`
+      : diff >= 0
+        ? `Proposed retrofit sends ${Math.abs(diff).toFixed(1)} m³ less runoff to the outlet`
+        : `Existing block sends ${Math.abs(diff).toFixed(1)} m³ less runoff to the outlet`;
+    const scope = isThreeTank
+      ? `Both layouts use the same rain and 120 m³ storage · ${rightStep.cumulativeCapturedOnceM3.toFixed(0)} vs. ${leftStep.cumulativeCapturedOnceM3.toFixed(0)} m³ captured`
+      : `${rightStep.cumulativeOutletM3.toFixed(0)} vs. ${leftStep.cumulativeOutletM3.toFixed(0)} m³ runoff to the outlet`;
 
     this.heroBarEl.innerHTML = `
       <span class="${numClass}">${sign}${Math.abs(diff).toFixed(1)} m³</span>
       <div class="hero-context">
-        <div class="hero-question">Same three tanks. Which layout catches more rain?</div>
-        <div class="hero-sub"><strong>${rightStep.cumulativeCapturedOnceM3.toFixed(0)} vs. ${leftStep.cumulativeCapturedOnceM3.toFixed(0)} m³ captured</strong> · ${phaseNote}</div>
+        <div class="hero-question">${headline}</div>
+        <div class="hero-sub"><strong>${scope}</strong> · ${phaseNote}</div>
       </div>
     `;
   }
@@ -971,8 +1068,8 @@ export class CatchmentShiftApp {
       const isSouth = this.state.selectedOutletId === 'CB-61879';
       this.timelineBarEl.innerHTML = `
         <div class="timeline-left">
-          <button type="button" id="tl-cb" class="btn ${isSouth ? 'btn--active' : ''}">CB-61879</button>
-          <button type="button" id="tl-one" class="btn ${!isSouth ? 'btn--active' : ''}">Outlet O-NE</button>
+          <button type="button" id="tl-cb" class="btn ${isSouth ? 'btn--active' : ''}">${this.geometry.blockDrainage.southBasinLabel}</button>
+          <button type="button" id="tl-one" class="btn ${!isSouth ? 'btn--active' : ''}">${this.geometry.blockDrainage.northOutletLabel}</button>
           <label class="select-inline">Storm depth
             <input id="tl-trace-rain" type="range" min="0" max="40" step="1" value="${this.state.traceRainfallMm}" style="width:120px;accent-color:var(--teal-dark);" />
             <span>${this.state.traceRainfallMm} mm</span>
@@ -1003,7 +1100,7 @@ export class CatchmentShiftApp {
     const ds = RAINFALL_DATASETS[this.state.rainfallDatasetId];
     const stepIdx = Math.min(this.state.stepIndex, ds.steps.length - 1);
     const currentStep = ds.steps[stepIdx];
-    const playText = this.state.isPlaying ? 'Pause' : 'Play';
+    const playText = this.state.isPlaying ? 'Pause' : this.state.pausedBeforeStorm2 ? 'Run Storm 2' : 'Play';
 
     const layoutPicker =
       this.state.planMode === 'teaching_3tank'
@@ -1021,23 +1118,39 @@ export class CatchmentShiftApp {
         <span class="step-current-label">${currentStep.label} (${stepIdx + 1}/${ds.steps.length})</span>
         <button type="button" id="tl-next" class="step-arrow-btn" aria-label="Next storm step" ${stepIdx >= ds.steps.length - 1 ? 'disabled' : ''}>▶</button>
       </div>
+      <label class="timeline-scrub" aria-label="Scrub storm sequence">
+        <input id="tl-scrub" type="range" min="0" max="${ds.steps.length - 1}" step="0.01" value="${Math.min(ds.steps.length - 1, stepIdx + this.state.stepProgress)}" />
+      </label>
       ${layoutPicker}
       <div class="mobile-map-toggle" role="group" aria-label="Mobile map selector">
-        <button type="button" id="mob-left" class="mode-btn ${this.state.mobileSide === 'left' ? 'mode-btn--active' : ''}">Reference</button>
-        <button type="button" id="mob-right" class="mode-btn ${this.state.mobileSide === 'right' ? 'mode-btn--active' : ''}">Your plan</button>
+        <button type="button" id="mob-left" class="mode-btn ${this.state.mobileSide === 'left' ? 'mode-btn--active' : ''}">${this.state.planMode === 'mixed_budget' ? 'Existing block' : 'Layout 1'}</button>
+        <button type="button" id="mob-right" class="mode-btn ${this.state.mobileSide === 'right' ? 'mode-btn--active' : ''}">${this.state.planMode === 'mixed_budget' ? 'Proposed retrofit' : 'Layout 2'}</button>
       </div>
     `;
 
     this.timelineBarEl.querySelector('#tl-play')?.addEventListener('click', () => this.togglePlay());
+    this.timelineBarEl.querySelector('#tl-scrub')?.addEventListener('input', (event) => {
+      this.stopReplayTimer();
+      const scrubPosition = Number((event.target as HTMLInputElement).value);
+      this.state.stepIndex = Math.min(ds.steps.length - 1, Math.floor(scrubPosition));
+      this.state.stepProgress = scrubPosition >= ds.steps.length - 1 ? 1 : scrubPosition - this.state.stepIndex;
+      this.state.pausedBeforeStorm2 = false;
+      this.renderMaps();
+    });
+    this.timelineBarEl.querySelector('#tl-scrub')?.addEventListener('change', () => {
+      this.updateUI();
+    });
     this.timelineBarEl.querySelector('#tl-prev')?.addEventListener('click', () => {
       this.stopReplayTimer();
       this.state.stepIndex = Math.max(0, stepIdx - 1);
+      this.state.stepProgress = 1;
       this.state.pausedBeforeStorm2 = false;
       this.updateUI();
     });
     this.timelineBarEl.querySelector('#tl-next')?.addEventListener('click', () => {
       this.stopReplayTimer();
       this.state.stepIndex = Math.min(ds.steps.length - 1, stepIdx + 1);
+      this.state.stepProgress = 1;
       this.state.pausedBeforeStorm2 = false;
       this.updateUI();
     });
@@ -1102,19 +1215,18 @@ export class CatchmentShiftApp {
 
     const leftBlocks =
       this.state.planMode === 'teaching_3tank'
-        ? `Reference ${renderLayoutBlocks({ primary: 'C', secondary: 'D' })}`
-        : active.leftLabel;
+        ? `Layout 1 ${renderLayoutBlocks({ primary: 'C', secondary: 'D' })}`
+        : 'Existing block';
     const rightBlocks =
       this.state.planMode === 'teaching_3tank'
-        ? `Your plan ${renderLayoutBlocks(this.reconcileUserAssignment() ?? { primary: 'C', secondary: 'B' })}`
-        : active.rightLabel;
+        ? `Layout 2 ${renderLayoutBlocks(this.reconcileUserAssignment() ?? { primary: 'C', secondary: 'B' })}`
+        : 'Proposed retrofit';
 
     this.leftHeadEl.innerHTML = `
       <div class="map-tag">
         <span class="map-tag-title">${leftBlocks}</span>
         <span class="map-tag-metrics">
-          <span class="metric-teal">${leftStep.cumulativeCapturedOnceM3.toFixed(1)} m³ kept out</span>
-          <span class="metric-amber">${leftStep.cumulativeOutletM3.toFixed(1)} m³ drain</span>
+          <span class="metric-teal">${this.state.planMode === 'teaching_3tank' ? `${leftStep.cumulativeCapturedOnceM3.toFixed(1)} m³ captured once` : `${leftStep.cumulativeOutletM3.toFixed(1)} m³ runoff to outlet`}</span>
         </span>
       </div>
     `;
@@ -1122,8 +1234,7 @@ export class CatchmentShiftApp {
       <div class="map-tag">
         <span class="map-tag-title">${rightBlocks}</span>
         <span class="map-tag-metrics">
-          <span class="metric-teal">${rightStep.cumulativeCapturedOnceM3.toFixed(1)} m³ kept out</span>
-          <span class="metric-amber">${rightStep.cumulativeOutletM3.toFixed(1)} m³ drain</span>
+          <span class="metric-teal">${this.state.planMode === 'teaching_3tank' ? `${rightStep.cumulativeCapturedOnceM3.toFixed(1)} m³ captured once` : `${rightStep.cumulativeOutletM3.toFixed(1)} m³ runoff to outlet`}</span>
         </span>
       </div>
     `;
@@ -1146,8 +1257,8 @@ export class CatchmentShiftApp {
       this.inspectorDrawerEl.innerHTML = `
         <div class="drawer-head">
           <div>
-            <h2 class="drawer-title">${isSouth ? 'Catch Basin CB-61879' : 'Modeled Outlet O-NE'}</h2>
-            <div class="drawer-sub">${isSouth ? 'Mapped drain · Elev. 206.31 m' : 'Modeled block outlet'}</div>
+            <h2 class="drawer-title">${isSouth ? this.geometry.blockDrainage.southBasinLabel : this.geometry.blockDrainage.northOutletLabel}</h2>
+            <div class="drawer-sub">${isSouth ? this.geometry.blockDrainage.southBasinElevM === null ? 'Modeled drainage' : `Mapped drain · Elev. ${this.geometry.blockDrainage.southBasinElevM.toFixed(2)} m` : this.geometry.blockDrainage.northOutletElevM === null ? 'Modeled block outlet' : `Mapped outlet · Elev. ${this.geometry.blockDrainage.northOutletElevM.toFixed(2)} m`}</div>
           </div>
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
@@ -1157,6 +1268,14 @@ export class CatchmentShiftApp {
       `;
     } else if (sel.kind === 'route') {
       const r = sel.route;
+      const elevationForNode = (nodeId: string): number | null => {
+        if (nodeId === 'CB-61879') return this.geometry.blockDrainage.southBasinElevM;
+        if (nodeId === 'OUTLET-NE') return this.geometry.blockDrainage.northOutletElevM;
+        return null;
+      };
+      const fromElevation = elevationForNode(r.fromNodeId);
+      const toElevation = elevationForNode(r.toNodeId);
+      const elevationDrop = fromElevation !== null && toElevation !== null ? fromElevation - toElevation : null;
       this.inspectorDrawerEl.innerHTML = `
         <div class="drawer-head">
           <div>
@@ -1166,6 +1285,7 @@ export class CatchmentShiftApp {
           <button type="button" id="dr-close" class="close-btn">×</button>
         </div>
         <div><strong>Step volume:</strong> ${r.volumeM3.toFixed(2)} m³</div>
+        ${elevationDrop !== null ? `<div><strong>Elevation drop:</strong> ${elevationDrop.toFixed(2)} m</div>` : ''}
         <div class="drawer-note">${r.evidenceLabel}</div>
       `;
     } else if (sel.kind === 'paved') {
@@ -1248,10 +1368,12 @@ export class CatchmentShiftApp {
         this.updateUI();
       });
       this.inspectorDrawerEl.querySelector('#dr-reuse')?.addEventListener('input', (e) => {
+        this.invalidateOptimizerSearch();
         this.state.sites = { ...this.state.sites, [roofId]: { ...site, dailyReuseM3: Number((e.target as HTMLInputElement).value) } };
         this.updateUI();
       });
       this.inspectorDrawerEl.querySelector('#dr-avail')?.addEventListener('change', (e) => {
+        this.invalidateOptimizerSearch();
         this.state.sites = { ...this.state.sites, [roofId]: { ...site, available: (e.target as HTMLInputElement).checked } };
         this.updateUI();
       });
@@ -1260,6 +1382,74 @@ export class CatchmentShiftApp {
     this.inspectorDrawerEl.querySelector('#dr-close')?.addEventListener('click', () => {
       this.state.selection = null;
       this.updateUI();
+    });
+  }
+
+  private startBestPlanSearch(): void {
+    this.invalidateOptimizerSearch();
+    this.optimizerLoading = true;
+    this.optimizerTestedCount = 0;
+    this.optimizerError = null;
+    const requestId = this.optimizerRequestId;
+    this.updateUI();
+    this.optimizerSkeletonTimer = window.setTimeout(() => {
+      if (this.optimizerLoading && requestId === this.optimizerRequestId) {
+        this.optimizerShowSkeleton = true;
+        this.renderUtilityDrawer();
+      }
+    }, 180);
+
+    if (!this.optimizerWorker) {
+      this.optimizerWorker = new Worker(new URL('../model/optimizer.worker.ts', import.meta.url), { type: 'module' });
+      this.optimizerWorker.onmessage = (event: MessageEvent) => {
+        const message = event.data as
+          | { readonly type: 'progress'; readonly requestId: number; readonly testedCount: number }
+          | { readonly type: 'result'; readonly requestId: number; readonly result: PlanSearchResult };
+        if (message.requestId !== this.optimizerRequestId) return;
+        if (message.type === 'progress') {
+          this.optimizerTestedCount = message.testedCount;
+          this.renderUtilityDrawer();
+          return;
+        }
+        this.optimizerLoading = false;
+        this.optimizerShowSkeleton = false;
+        this.optimizerTestedCount = message.result.testedCount;
+        this.optimizerResult = message.result;
+        this.optimizerPreview = message.result.winner;
+        if (this.optimizerSkeletonTimer !== null) {
+          window.clearTimeout(this.optimizerSkeletonTimer);
+          this.optimizerSkeletonTimer = null;
+        }
+        if (message.result.winner) {
+          this.state.planMode = 'mixed_budget';
+          this.state.stepIndex = 0;
+          this.state.stepProgress = 0;
+          this.state.pausedBeforeStorm2 = false;
+          this.state.isPlaying = true;
+          this.updateUI();
+          this.replayStartedAt = performance.now();
+          this.replayStartProgress = 0;
+          this.scheduleNextTick();
+        } else {
+          this.renderUtilityDrawer();
+        }
+      };
+      this.optimizerWorker.onerror = () => {
+        if (requestId !== this.optimizerRequestId) return;
+        this.optimizerLoading = false;
+        this.optimizerError = 'Plan search failed. Check the selected budget and site constraints, then try again.';
+        this.renderUtilityDrawer();
+      };
+    }
+
+    this.optimizerWorker.postMessage({
+      requestId,
+      sites: this.state.sites,
+      dataset: this.getActiveDataset(),
+      budgetUsd: this.state.budgetUsd,
+      gardenAvailable: this.state.gardenAvailable,
+      goal: this.optimizerGoal,
+      targetM3: this.optimizerGoal === 'cost_target' ? this.optimizerTargetM3 : null,
     });
   }
 
@@ -1287,7 +1477,6 @@ export class CatchmentShiftApp {
         </div>
       `;
     } else if (panel === 'advanced') {
-      const opt = optimizeMixedRetrofit(this.state.sites, RAINFALL_DATASETS.planning_oct, this.state.budgetUsd, this.state.gardenAvailable);
       const curSim = simulateNetwork(this.state.sites, this.state.mixedPlan, RAINFALL_DATASETS.planning_oct, this.state.gardenAvailable);
       const thresh = findRoofBReuseThreshold(this.state.sites, RAINFALL_DATASETS.two_storm_teaching);
 
@@ -1306,7 +1495,6 @@ export class CatchmentShiftApp {
         <div>Upfront est: <strong>$${(curSim.upfrontEstimateUsd / 1000).toFixed(0)}k</strong> · Upkeep: <em>~$${curSim.annualOmEstimateUsd.toLocaleString()}/yr</em></div>
         <div class="drawer-row">
           <button type="button" id="adv-garden" class="btn">${this.state.mixedPlan.installRainGarden ? '✓ Rain Garden G1' : '+ Rain Garden G1'}</button>
-          <button type="button" id="adv-best-mixed" class="btn btn--primary">Best in budget ($${(opt.leastOutlet.upfrontEstimateUsd / 1000).toFixed(0)}k)</button>
         </div>
         <button type="button" id="adv-reset" class="btn">Reset scenario defaults</button>
       `;
@@ -1320,21 +1508,18 @@ export class CatchmentShiftApp {
         this.updateUI();
       });
       this.utilityDrawerEl.querySelector('#adv-b-reuse')?.addEventListener('input', (e) => {
+        this.invalidateOptimizerSearch();
         this.state.sites = { ...this.state.sites, B: { ...this.state.sites.B, dailyReuseM3: Number((e.target as HTMLInputElement).value) } };
         this.updateUI();
       });
       this.utilityDrawerEl.querySelector('#adv-budget')?.addEventListener('input', (e) => {
+        this.invalidateOptimizerSearch();
         this.state.budgetUsd = Number((e.target as HTMLInputElement).value);
         this.updateUI();
       });
       this.utilityDrawerEl.querySelector('#adv-garden')?.addEventListener('click', () => {
         this.state.planMode = 'mixed_budget';
         this.state.mixedPlan = { ...this.state.mixedPlan, installRainGarden: !this.state.mixedPlan.installRainGarden };
-        this.updateUI();
-      });
-      this.utilityDrawerEl.querySelector('#adv-best-mixed')?.addEventListener('click', () => {
-        this.state.planMode = 'mixed_budget';
-        this.state.mixedPlan = opt.leastOutlet.plan;
         this.updateUI();
       });
       this.utilityDrawerEl.querySelector('#adv-reset')?.addEventListener('click', () => {
@@ -1346,6 +1531,97 @@ export class CatchmentShiftApp {
         this.state.pausedBeforeStorm2 = false;
         this.state.camera = { ...DEFAULT_CAMERA };
         this.updateUI();
+      });
+    } else if (panel === 'optimizer') {
+      const dataset = this.getActiveDataset();
+      const winner = this.optimizerResult?.winner ?? null;
+      const placements = winner
+        ? ['A', 'B', 'C', 'D'].flatMap((roofId) => {
+            const control = winner.plan.controls[roofId as RoofId];
+            return control === 'none' ? [] : [`${roofId}: ${CONTROL_CATALOG[control].shortLabel}`];
+          }).concat(winner.plan.installRainGarden ? ['Rain Garden G1'] : [])
+        : [];
+      const reason = this.optimizerGoal === 'least_runoff'
+        ? 'Lowest modeled runoff to the outlet among feasible layouts; ties favor reuse, then lower cost.'
+        : this.optimizerGoal === 'most_reused'
+          ? 'Highest modeled reuse among feasible layouts; ties favor lower outlet runoff, then lower cost.'
+          : `Lowest upfront cost among layouts that reduce outlet runoff by at least ${this.optimizerTargetM3.toFixed(0)} m³.`;
+
+      this.utilityDrawerEl.innerHTML = `
+        <div class="drawer-head">
+          <div><h2 class="drawer-title">Find best plan</h2><div class="drawer-sub">${dataset.name} · best of the modeled options evaluated</div></div>
+          <button type="button" id="ut-close" class="close-btn" aria-label="Close plan finder">×</button>
+        </div>
+        <label class="optimizer-field">Objective
+          <select id="optimizer-goal">
+            <option value="least_runoff" ${this.optimizerGoal === 'least_runoff' ? 'selected' : ''}>Least runoff under budget</option>
+            <option value="most_reused" ${this.optimizerGoal === 'most_reused' ? 'selected' : ''}>Most water reused under budget</option>
+            <option value="cost_target" ${this.optimizerGoal === 'cost_target' ? 'selected' : ''}>Lowest upfront cost to hit a runoff-reduction target</option>
+          </select>
+        </label>
+        ${this.optimizerGoal === 'cost_target' ? `<label class="optimizer-field">Runoff reduction target
+          <span class="optimizer-input-unit"><input id="optimizer-target" type="number" min="0" step="1" value="${this.optimizerTargetM3}" /><span>m³ less at outlet</span></span>
+        </label>` : ''}
+        <label class="optimizer-field">Upfront budget
+          <span class="optimizer-budget-value">$${this.state.budgetUsd.toLocaleString()}</span>
+          <input id="optimizer-budget" type="range" min="50000" max="220000" step="10000" value="${this.state.budgetUsd}" />
+        </label>
+        <button type="button" id="optimizer-run" class="btn btn--primary" ${this.optimizerLoading ? 'disabled' : ''}>${this.optimizerLoading ? 'Testing layouts…' : 'Run search'}</button>
+        ${this.optimizerLoading ? `
+          <div class="optimizer-loading" aria-live="polite">
+            <strong>Testing retrofit layouts…</strong>
+            <span>${this.optimizerTestedCount > 0 ? `${this.optimizerTestedCount.toLocaleString()} plans tested` : 'Evaluating the selected storm and available sites'}</span>
+            ${this.optimizerShowSkeleton ? `<div class="optimizer-skeleton-card" aria-hidden="true"><i></i><i></i><div><i></i><i></i><i></i></div></div>` : ''}
+          </div>` : ''}
+        ${this.optimizerError ? `<div class="optimizer-warning" role="alert">${this.optimizerError}</div>` : ''}
+        ${this.optimizerResult && !winner ? `<div class="optimizer-warning" role="status">No layout meets that target within the selected budget. The maximum modeled reduction is ${this.optimizerResult.maximumRunoffReductionM3.toFixed(1)} m³.</div>` : ''}
+        ${winner && this.optimizerResult ? `
+          <section class="optimizer-result" aria-live="polite">
+            <div class="optimizer-result-kicker">Best of the modeled options evaluated · ${this.optimizerResult.testedCount.toLocaleString()} plans</div>
+            <h3>${this.optimizerGoal === 'least_runoff' ? `${this.optimizerResult.runoffReductionM3?.toFixed(1)} m³ less runoff to the outlet` : this.optimizerGoal === 'most_reused' ? `${winner.totalReusedM3.toFixed(1)} m³ water reused` : `Target met: ${this.optimizerResult.runoffReductionM3?.toFixed(1)} m³ less runoff`}</h3>
+            <div class="optimizer-metrics">
+              <div><span>Upfront cost</span><strong>$${winner.upfrontEstimateUsd.toLocaleString()}</strong></div>
+              <div><span>Runoff reduction</span><strong>${this.optimizerResult.runoffReductionM3?.toFixed(1)} m³</strong></div>
+              <div><span>Water reused</span><strong>${winner.totalReusedM3.toFixed(1)} m³</strong></div>
+            </div>
+            <div><strong>Recommended placements:</strong> ${placements.join(' · ') || 'No retrofit'}</div>
+            <p>${reason}</p>
+            <div class="drawer-note">The proposed layout is shown on the right map. Motion follows modeled paths; movement between calculated states is illustrative.</div>
+            <button type="button" id="optimizer-apply" class="btn btn--primary">Apply &amp; replay</button>
+          </section>` : ''}
+      `;
+
+      this.utilityDrawerEl.querySelector('#optimizer-goal')?.addEventListener('change', (event) => {
+        this.optimizerGoal = (event.target as HTMLSelectElement).value as PlanSearchGoal;
+        this.invalidateOptimizerSearch();
+        this.updateUI();
+      });
+      this.utilityDrawerEl.querySelector('#optimizer-target')?.addEventListener('change', (event) => {
+        this.optimizerTargetM3 = Math.max(0, Number((event.target as HTMLInputElement).value));
+        this.invalidateOptimizerSearch();
+        this.updateUI();
+      });
+      this.utilityDrawerEl.querySelector('#optimizer-budget')?.addEventListener('change', (event) => {
+        this.invalidateOptimizerSearch();
+        this.state.budgetUsd = Number((event.target as HTMLInputElement).value);
+        this.updateUI();
+      });
+      this.utilityDrawerEl.querySelector('#optimizer-run')?.addEventListener('click', () => this.startBestPlanSearch());
+      this.utilityDrawerEl.querySelector('#optimizer-apply')?.addEventListener('click', () => {
+        if (!winner) return;
+        this.stopReplayTimer();
+        this.state.mixedPlan = winner.plan;
+        this.optimizerPreview = null;
+        this.optimizerResult = null;
+        this.state.planMode = 'mixed_budget';
+        this.state.stepIndex = 0;
+        this.state.stepProgress = 0;
+        this.state.pausedBeforeStorm2 = false;
+        this.state.isPlaying = true;
+        this.updateUI();
+        this.replayStartedAt = performance.now();
+        this.replayStartProgress = 0;
+        this.scheduleNextTick();
       });
     } else {
       // Compare other plans (full leaderboard tucked behind button)
@@ -1373,10 +1649,9 @@ export class CatchmentShiftApp {
         { name: 'Biggest roofs', sim: simulateNetwork(this.state.sites, bigFirst, ds, this.state.gardenAvailable) },
         { name: 'Best 1-storm', sim: simulateNetwork(this.state.sites, best1, ds, this.state.gardenAvailable) },
         { name: 'Best planning', sim: simulateNetwork(this.state.sites, bestPlan, ds, this.state.gardenAvailable) },
-        { name: 'Your plan', sim: simulateNetwork(this.state.sites, active.rightPlan, ds, this.state.gardenAvailable) },
+        { name: this.state.planMode === 'mixed_budget' ? 'Proposed retrofit' : 'Your layout', sim: simulateNetwork(this.state.sites, active.rightPlan, ds, this.state.gardenAvailable) },
       ];
       const minOut = Math.min(...rows.map((r) => r.sim.totalOutletM3));
-      const baseOut = Math.max(0.01, rows[0].sim.totalOutletM3);
 
       this.utilityDrawerEl.innerHTML = `
         <div class="drawer-head">
@@ -1384,14 +1659,13 @@ export class CatchmentShiftApp {
           <button type="button" id="ut-close" class="close-btn">×</button>
         </div>
         <table class="lb-table">
-          <thead><tr><th>Plan</th><th>Kept out</th><th>Reused</th><th>To drain</th></tr></thead>
+          <thead><tr><th>Plan</th><th>m³ less runoff to outlet</th><th>Water reused</th><th>Runoff to outlet</th></tr></thead>
           <tbody>
             ${rows
               .map((r) => {
-                const kept = Math.max(0, rows[0].sim.totalOutletM3 - r.sim.totalOutletM3);
-                const pct = Math.round((kept / baseOut) * 100);
+                const reduction = Math.max(0, rows[0].sim.totalOutletM3 - r.sim.totalOutletM3);
                 const isBest = Math.abs(r.sim.totalOutletM3 - minOut) < 0.05;
-                return `<tr class="${isBest ? 'lb-best' : ''}"><td>${r.name}</td><td>${kept.toFixed(0)} m³ (−${pct}%)</td><td>${r.sim.totalReusedM3.toFixed(0)} m³</td><td>${r.sim.totalOutletM3.toFixed(0)} m³</td></tr>`;
+                return `<tr class="${isBest ? 'lb-best' : ''}"><td>${r.name}</td><td>${reduction.toFixed(0)} m³ less</td><td>${r.sim.totalReusedM3.toFixed(0)} m³</td><td>${r.sim.totalOutletM3.toFixed(0)} m³</td></tr>`;
               })
               .join('')}
           </tbody>
@@ -1428,6 +1702,13 @@ export class CatchmentShiftApp {
 
     this.leftCanvas.render({
       stepResult: leftSim.steps[stepIdx],
+      previousStepResult: leftSim.steps[stepIdx - 1],
+      stepProgress: this.state.stepProgress,
+      rainIntensity: currentStep.phase === 'storm1' || currentStep.phase === 'storm2' || currentStep.phase === 'storm3'
+        ? this.state.stepProgress
+        : ds.steps[stepIdx - 1]?.phase.startsWith('storm') ? 1 - this.state.stepProgress : 0,
+      reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      showTerrain: this.state.showTerrain,
       plan: active.leftPlan,
       availableByRoof,
       camera: this.state.camera,
@@ -1454,6 +1735,13 @@ export class CatchmentShiftApp {
       const draggable = this.getDraggableAssignmentFor(true);
       this.rightCanvas.render({
         stepResult: rightSim.steps[stepIdx],
+        previousStepResult: rightSim.steps[stepIdx - 1],
+        stepProgress: this.state.stepProgress,
+        rainIntensity: currentStep.phase === 'storm1' || currentStep.phase === 'storm2' || currentStep.phase === 'storm3'
+          ? this.state.stepProgress
+          : ds.steps[stepIdx - 1]?.phase.startsWith('storm') ? 1 - this.state.stepProgress : 0,
+        reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+        showTerrain: this.state.showTerrain,
         plan: active.rightPlan,
         availableByRoof,
         camera: this.state.camera,

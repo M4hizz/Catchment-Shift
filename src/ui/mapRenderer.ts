@@ -54,6 +54,11 @@ export type MapClickHit =
 
 export interface DrainageMapRenderState {
   readonly stepResult: SimulationStepResult;
+  readonly previousStepResult?: SimulationStepResult;
+  readonly stepProgress: number;
+  readonly rainIntensity: number;
+  readonly reducedMotion: boolean;
+  readonly showTerrain: boolean;
   readonly plan: RetrofitPlan;
   readonly availableByRoof: Record<RoofId, boolean>;
   readonly camera: CameraState;
@@ -243,6 +248,12 @@ export class DrainageNeighborhoodCanvas {
       const [rx, ry] = toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
       return [rx, ry - 20];
     }
+    if (nodeId.startsWith('reuse-')) {
+      const rId = nodeId.replace('reuse-', '') as RoofId;
+      const fp = this.dataset.footprints[rId];
+      const [rx, ry] = toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
+      return [rx + 30, ry + 8];
+    }
     const rId = nodeId as RoofId;
     const fp = this.dataset.footprints[rId];
     return toRoofPoint(fp.centroidMeters, fp.schematicHeightM, vp);
@@ -354,8 +365,9 @@ export class DrainageNeighborhoodCanvas {
     ctx.fillStyle = '#dde5df';
     ctx.fillRect(0, 0, w, h);
 
-    this.drawContours(vp);
+    this.drawContours(vp, state.showTerrain);
     this.drawStreets(vp);
+    this.drawRainOverlay(state);
     this.drawContextBuildings(vp, state);
     this.drawStreetLabels(vp);
     this.drawPavedAndGarden(vp, state);
@@ -367,19 +379,39 @@ export class DrainageNeighborhoodCanvas {
       this.drawDraggableTrays(vp, state);
     }
     this.drawDropPreview(vp, state);
+    this.drawTerrainElevationLabels(vp, state.showTerrain);
     this.drawHoverTooltip(state);
     this.drawMapFurniture(vp);
   }
 
-  private drawContours(vp: ViewportTransform): void {
+  private drawRainOverlay(state: DrainageMapRenderState): void {
+    if (state.rainIntensity <= 0.01) return;
+    const { ctx } = this;
+    const progress = state.reducedMotion ? 0 : (state.animClockMs * 0.018) % 18;
+    ctx.save();
+    ctx.globalAlpha = Math.min(0.28, state.rainIntensity * 0.28);
+    ctx.strokeStyle = '#4d91a0';
+    ctx.lineWidth = 1;
+    for (let x = -24; x < this.cssWidth + 24; x += 24) {
+      for (let y = -24; y < this.cssHeight + 24; y += 24) {
+        ctx.beginPath();
+        ctx.moveTo(x + progress, y);
+        ctx.lineTo(x - 3 + progress, y + 9);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawContours(vp: ViewportTransform, visible: boolean): void {
     const { ctx } = this;
     const contours = this.dataset.contextContours ?? [];
-    if (contours.length === 0) return;
+    if (!visible || contours.length === 0) return;
 
     ctx.save();
-    ctx.strokeStyle = 'rgba(100, 116, 108, 0.22)';
     ctx.lineWidth = 0.85;
     for (const c of contours) {
+      ctx.strokeStyle = c.elevationM >= 208 ? 'rgba(78, 123, 108, 0.34)' : 'rgba(109, 133, 119, 0.25)';
       for (const path of c.pathsMeters) {
         ctx.beginPath();
         path.forEach((pt, idx) => {
@@ -390,6 +422,36 @@ export class DrainageNeighborhoodCanvas {
         ctx.stroke();
       }
     }
+    ctx.restore();
+  }
+
+  private drawTerrainElevationLabels(vp: ViewportTransform, visible: boolean): void {
+    const { ctx } = this;
+    const contours = this.dataset.contextContours ?? [];
+    if (!visible || contours.length === 0) return;
+    const ordered = [...contours].sort((a, b) => a.elevationM - b.elevationM);
+    ctx.save();
+    [ordered[0], ordered[ordered.length - 1]].forEach((contour, index) => {
+      const location = contour?.pathsMeters[0]?.[0];
+      if (!location) return;
+      const [x, y] = toGroundPoint(location, vp);
+      const label = `${index === 0 ? 'Low' : 'High'} · ${contour.elevationM.toFixed(1)} m`;
+      ctx.font = '700 10px system-ui, sans-serif';
+      const width = ctx.measureText(label).width + 12;
+      const labelX = Math.max(8, Math.min(vp.width - width - 8, x + 7));
+      const labelY = Math.max(34, Math.min(vp.height - 28, y - 10));
+      ctx.beginPath();
+      ctx.arc(x, y, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = index === 0 ? '#3d7d67' : '#2c6555';
+      ctx.fill();
+      drawRoundedRect(ctx, labelX, labelY, width, 18, 3);
+      ctx.fillStyle = 'rgba(255,255,255,0.96)';
+      ctx.fill();
+      ctx.fillStyle = '#365747';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, labelX + 6, labelY + 9);
+    });
     ctx.restore();
   }
 
@@ -792,9 +854,10 @@ export class DrainageNeighborhoodCanvas {
     if (!state.showRoutes) return;
 
     const { ctx } = this;
-    const pulse = (state.animClockMs * 0.035) % 18;
+    const progress = Math.max(0, Math.min(1, state.stepProgress));
 
     for (const route of state.stepResult.routes) {
+      if (route.volumeM3 <= 0.05) continue;
       if (state.dimNonContributing && state.selectedOutletId === 'CB-61879') {
         if (route.fromNodeId === 'A' || route.toNodeId === 'OUTLET-NE') {
           continue;
@@ -802,7 +865,8 @@ export class DrainageNeighborhoodCanvas {
       }
 
       const p0 = this.getNodeScreenPoint(route.fromNodeId, vp);
-      const p1 = this.getNodeScreenPoint(route.toNodeId, vp);
+      const target = this.getNodeScreenPoint(route.toNodeId, vp);
+      const p1: Point2D = [p0[0] + (target[0] - p0[0]) * progress, p0[1] + (target[1] - p0[1]) * progress];
       this.lastRoutesRendered.push({ route, p0, p1 });
 
       const isSelected = state.selectedRouteId === route.id;
@@ -825,9 +889,7 @@ export class DrainageNeighborhoodCanvas {
       ctx.strokeStyle = isSelected ? '#0f172a' : strokeColor;
       ctx.lineWidth = lineWidth;
       ctx.setLineDash(dashPattern);
-      if (route.volumeM3 > 0.05 && dashPattern.length > 0) {
-        ctx.lineDashOffset = -pulse;
-      }
+      ctx.lineDashOffset = 0;
       ctx.beginPath();
       ctx.moveTo(p0[0], p0[1]);
       ctx.lineTo(p1[0], p1[1]);
@@ -836,7 +898,7 @@ export class DrainageNeighborhoodCanvas {
       const dx = p1[0] - p0[0];
       const dy = p1[1] - p0[1];
       const len = Math.hypot(dx, dy);
-      if (len > 18) {
+      if (len > 18 && progress >= 0.99) {
         const angle = Math.atan2(dy, dx);
         const ax = p0[0] + dx * 0.65;
         const ay = p0[1] + dy * 0.65;
@@ -850,6 +912,16 @@ export class DrainageNeighborhoodCanvas {
         ctx.lineTo(-4, 3.8);
         ctx.closePath();
         ctx.fill();
+      }
+      if (!state.reducedMotion && route.volumeM3 > 0.05 && len > 10) {
+        const phase = (state.animClockMs * 0.00042) % 1;
+        for (const offset of [0, 0.52]) {
+          const t = (phase + offset) % 1;
+          ctx.beginPath();
+          ctx.arc(p0[0] + dx * t, p0[1] + dy * t, 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = strokeColor;
+          ctx.fill();
+        }
       }
       ctx.restore();
     }
@@ -875,16 +947,16 @@ export class DrainageNeighborhoodCanvas {
       {
         id: 'CB-61879',
         pos: toGroundPoint(bd.southBasinCenterMeters, vp),
-        title: 'Drain',
+        title: bd.southBasinLabel,
         vol: state.stepResult.southBasinVolumeM3,
-        isMapped: true,
+        isMapped: this.dataset.contextCatchBasins.length > 0,
       },
       {
         id: 'OUTLET-NE',
         pos: toGroundPoint(bd.northOutletCenterMeters, vp),
-        title: 'Outlet',
+        title: bd.northOutletLabel,
         vol: state.stepResult.northOutletVolumeM3,
-        isMapped: false,
+        isMapped: this.dataset.contextCatchBasins.some((basin) => basin.assetId === 56838),
       },
     ];
 
@@ -979,8 +1051,15 @@ export class DrainageNeighborhoodCanvas {
       const ctrlId = state.plan.controls[roofId];
       if (state.showFillBars && isAvailable && ctrlId !== 'none' && !state.draggableTanksAssignment) {
         const cap = Math.max(1, snap.capacityM3);
-        const fill = Math.min(1, snap.endStoredM3 / cap);
-        this.drawMiniFillBar(rx, ry - 20, fill, '#0d9488', snap.overflowNowM3 > 0.05);
+        const startStored = state.previousStepResult?.sites[roofId].endStoredM3 ?? 0;
+        const stored = startStored + (snap.endStoredM3 - startStored) * state.stepProgress;
+        const fill = Math.min(1, stored / cap);
+        this.drawMiniFillBar(rx, ry - 20, fill, '#0d9488', snap.overflowNowM3 > 0.05 && state.stepProgress > 0.05);
+        ctx.font = '700 8px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = snap.overflowNowM3 > 0.05 && state.stepProgress > 0.05 ? '#a85605' : '#164e63';
+        ctx.fillText(`${stored.toFixed(0)} / ${cap} m³${snap.overflowNowM3 > 0.05 && state.stepProgress > 0.05 ? ' · spill' : ''}`, rx, ry - 15);
       }
 
       // Spotlight badge during dry gap placed left of B so it never touches C's tray

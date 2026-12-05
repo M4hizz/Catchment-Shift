@@ -133,6 +133,18 @@ export interface MixedOptimizationResult {
   readonly costDifferenceUsd: number;
 }
 
+export type PlanSearchGoal = 'least_runoff' | 'most_reused' | 'cost_target';
+
+export interface PlanSearchResult {
+  readonly goal: PlanSearchGoal;
+  readonly winner: SimulationSummary | null;
+  readonly testedCount: number;
+  readonly baselineOutletM3: number;
+  readonly runoffReductionM3: number | null;
+  readonly maximumRunoffReductionM3: number;
+  readonly targetM3: number | null;
+}
+
 export const CONTROL_CATALOG: Record<ControlOptionId, ControlSpec> = {
   none: {
     id: 'none',
@@ -257,6 +269,9 @@ export function simulateNetwork(
 ): SimulationSummary {
   const { upfrontEstimateUsd, annualOmEstimateUsd } = computePlanCosts(plan);
   const gardenInstalled = plan.installRainGarden && gardenAvailable;
+  const isBrampton = sites.A.objectId === 174791;
+  const southDrainLabel = isBrampton ? 'CB-61879' : 'Modeled drainage';
+  const northDrainLabel = isBrampton ? 'Outlet O-NE (CB-56838)' : 'Modeled outlet';
 
   const cisternStored: Record<RoofId, number> = { A: 0, B: 0, C: 0, D: 0 };
   let gardenStored = 0;
@@ -330,6 +345,20 @@ export function simulateNetwork(
         capacityM3: capacity,
       };
 
+      if (reusedNow > 0.05) {
+        routes.push({
+          id: `route-${roofId}-reuse`,
+          fromLabel: `Cistern ${roofId}`,
+          toLabel: `Reuse demand at Roof ${roofId}`,
+          fromNodeId: `cistern-${roofId}`,
+          toNodeId: `reuse-${roofId}`,
+          kind: 'connected',
+          evidenceType: 'assumed_connection',
+          evidenceLabel: 'Modeled non-potable reuse during the dry gap',
+          volumeM3: reusedNow,
+        });
+      }
+
       // Route classification & evidence
       if (hasControl) {
         routes.push({
@@ -367,12 +396,12 @@ export function simulateNetwork(
           routes.push({
             id: `route-${roofId}-ovf-cb`,
             fromLabel: `Cistern ${roofId} overflow`,
-            toLabel: 'CB-61879',
+            toLabel: southDrainLabel,
             fromNodeId: roofId,
             toNodeId: 'CB-61879',
             kind: 'overflow',
             evidenceType: 'terrain_inferred',
-            evidenceLabel: 'Terrain-inferred overflow path to mapped catch basin',
+            evidenceLabel: isBrampton ? 'Terrain-inferred overflow path to mapped catch basin CB-61879' : 'Modeled drainage path for overflow',
             volumeM3: overflowNow,
           });
         } else {
@@ -380,12 +409,12 @@ export function simulateNetwork(
           routes.push({
             id: `route-${roofId}-ovf-out`,
             fromLabel: `Cistern ${roofId} overflow`,
-            toLabel: 'Outlet O-NE',
+            toLabel: northDrainLabel,
             fromNodeId: roofId,
             toNodeId: 'OUTLET-NE',
             kind: 'overflow',
             evidenceType: 'terrain_inferred',
-            evidenceLabel: 'Terrain-inferred overflow path to modeled outlet',
+            evidenceLabel: isBrampton ? 'Terrain-inferred overflow path to modeled outlet' : 'Modeled outlet path for overflow',
             volumeM3: overflowNow,
           });
         }
@@ -397,14 +426,14 @@ export function simulateNetwork(
           routes.push({
             id: `route-${roofId}-byp`,
             fromLabel: `Roof ${roofId} bypass`,
-            toLabel: 'CB-61879',
+            toLabel: southDrainLabel,
             fromNodeId: roofId,
             toNodeId: 'CB-61879',
             kind: 'bypass',
             evidenceType: hasControl ? 'assumed_connection' : 'terrain_inferred',
             evidenceLabel: hasControl
               ? 'Unconnected roof bypass (assumed split)'
-              : 'Uncontrolled roof runoff (terrain slope toward CB-61879)',
+              : isBrampton ? 'Uncontrolled roof runoff (terrain slope toward CB-61879)' : 'Uncontrolled roof runoff (modeled drainage direction)',
             volumeM3: bypass,
           });
         } else {
@@ -412,14 +441,14 @@ export function simulateNetwork(
           routes.push({
             id: `route-${roofId}-byp`,
             fromLabel: `Roof ${roofId} bypass`,
-            toLabel: 'Outlet O-NE',
+            toLabel: northDrainLabel,
             fromNodeId: roofId,
             toNodeId: 'OUTLET-NE',
             kind: 'bypass',
             evidenceType: hasControl ? 'assumed_connection' : 'terrain_inferred',
             evidenceLabel: hasControl
               ? 'Unconnected roof bypass (assumed split)'
-              : 'Uncontrolled roof runoff (terrain slope toward CB-56838 / O-NE)',
+              : isBrampton ? 'Uncontrolled roof runoff (terrain slope toward CB-56838 / O-NE)' : 'Uncontrolled roof runoff (modeled outlet direction)',
             volumeM3: bypass,
           });
         }
@@ -449,19 +478,19 @@ export function simulateNetwork(
         toNodeId: 'G1',
         kind: 'terrain_surface',
         evidenceType: 'terrain_inferred',
-        evidenceLabel: 'Terrain-inferred sheet flow from lot into Rain Garden G1',
+        evidenceLabel: isBrampton ? 'Terrain-inferred sheet flow from lot into Rain Garden G1' : 'Modeled sheet flow from lot into Rain Garden G1',
         volumeM3: pavedToGarden,
       });
     }
     routes.push({
       id: 'route-p1-cb',
       fromLabel: 'Paved Lot P1',
-      toLabel: 'CB-61879',
+      toLabel: southDrainLabel,
       fromNodeId: 'P1',
       toNodeId: 'CB-61879',
       kind: 'terrain_surface',
       evidenceType: 'terrain_inferred',
-      evidenceLabel: 'Terrain-inferred surface flow along 208→206.3 m slope',
+      evidenceLabel: isBrampton ? 'Terrain-inferred surface flow along 208→206.3 m slope' : 'Modeled surface flow toward drainage',
       volumeM3: pavedBypass,
     });
 
@@ -488,12 +517,12 @@ export function simulateNetwork(
       routes.push({
         id: 'route-g1-cb',
         fromLabel: 'Rain Garden G1 overflow',
-        toLabel: 'CB-61879',
+        toLabel: southDrainLabel,
         fromNodeId: 'G1',
         toNodeId: 'CB-61879',
         kind: 'overflow',
-        evidenceType: 'mapped_asset',
-        evidenceLabel: 'Overflow to mapped Brampton Catch Basin CB-61879',
+        evidenceType: isBrampton ? 'mapped_asset' : 'terrain_inferred',
+        evidenceLabel: isBrampton ? 'Overflow to mapped Brampton Catch Basin CB-61879' : 'Overflow to modeled drainage',
         volumeM3: gardenOverflowNow,
       });
     }
@@ -505,13 +534,13 @@ export function simulateNetwork(
 
     routes.push({
       id: 'route-cb-outlet',
-      fromLabel: 'CB-61879 corridor',
-      toLabel: 'Outlet O-NE (CB-56838)',
+      fromLabel: isBrampton ? 'CB-61879 corridor' : 'Modeled drainage corridor',
+      toLabel: northDrainLabel,
       fromNodeId: 'CB-61879',
       toNodeId: 'OUTLET-NE',
       kind: 'terrain_surface',
-      evidenceType: 'mapped_asset',
-      evidenceLabel: 'Mapped catch basin corridor (206.3 m → 202.1 m)',
+      evidenceType: isBrampton ? 'mapped_asset' : 'terrain_inferred',
+      evidenceLabel: isBrampton ? 'Mapped catch basin corridor (206.3 m → 202.1 m)' : 'Modeled drainage path; elevation data unavailable',
       volumeM3: southBasinStepVol,
     });
 
@@ -667,6 +696,70 @@ export function optimizeMixedRetrofit(
     outletTradeoffM3: mostReused.totalOutletM3 - leastOutlet.totalOutletM3,
     reuseTradeoffM3: mostReused.totalReusedM3 - leastOutlet.totalReusedM3,
     costDifferenceUsd: mostReused.upfrontEstimateUsd - leastOutlet.upfrontEstimateUsd,
+  };
+}
+
+export function searchMixedRetrofit(
+  sites: Record<RoofId, SiteConfig>,
+  dataset: RainfallDataset,
+  budgetUsd: number,
+  gardenAvailable: boolean,
+  goal: PlanSearchGoal,
+  targetM3: number | null,
+  onProgress?: (testedCount: number) => void,
+): PlanSearchResult {
+  const noRetrofit: RetrofitPlan = {
+    controls: { A: 'none', B: 'none', C: 'none', D: 'none' },
+    installRainGarden: false,
+  };
+  const baselineOutletM3 = simulateNetwork(sites, noRetrofit, dataset, gardenAvailable).totalOutletM3;
+  const optionsFor = (id: RoofId): ControlOptionId[] =>
+    sites[id].available ? ['none', 'cistern_20', 'cistern_40', 'cistern_80'] : ['none'];
+  const candidates: SimulationSummary[] = [];
+  let testedCount = 0;
+
+  for (const a of optionsFor('A')) {
+    for (const b of optionsFor('B')) {
+      for (const c of optionsFor('C')) {
+        for (const d of optionsFor('D')) {
+          for (const installRainGarden of gardenAvailable ? [false, true] : [false]) {
+            const plan: RetrofitPlan = { controls: { A: a, B: b, C: c, D: d }, installRainGarden };
+            if (computePlanCosts(plan).upfrontEstimateUsd > budgetUsd + 1e-6) continue;
+            candidates.push(simulateNetwork(sites, plan, dataset, gardenAvailable));
+            testedCount += 1;
+            if (testedCount % 16 === 0) onProgress?.(testedCount);
+          }
+        }
+      }
+    }
+  }
+
+  let eligible = candidates;
+  if (goal === 'cost_target') {
+    eligible = candidates.filter((candidate) => baselineOutletM3 - candidate.totalOutletM3 >= (targetM3 ?? Infinity) - 1e-6);
+  }
+  const winner = [...eligible].sort((a, b) => {
+    if (goal === 'most_reused') {
+      return b.totalReusedM3 - a.totalReusedM3 || a.totalOutletM3 - b.totalOutletM3 || a.upfrontEstimateUsd - b.upfrontEstimateUsd;
+    }
+    if (goal === 'cost_target') {
+      return a.upfrontEstimateUsd - b.upfrontEstimateUsd || a.totalOutletM3 - b.totalOutletM3 || b.totalReusedM3 - a.totalReusedM3;
+    }
+    return a.totalOutletM3 - b.totalOutletM3 || b.totalReusedM3 - a.totalReusedM3 || a.upfrontEstimateUsd - b.upfrontEstimateUsd;
+  })[0] ?? null;
+  const maximumRunoffReductionM3 = candidates.length > 0
+    ? baselineOutletM3 - Math.min(...candidates.map((candidate) => candidate.totalOutletM3))
+    : 0;
+
+  onProgress?.(testedCount);
+  return {
+    goal,
+    winner,
+    testedCount,
+    baselineOutletM3,
+    runoffReductionM3: winner ? baselineOutletM3 - winner.totalOutletM3 : null,
+    maximumRunoffReductionM3,
+    targetM3: goal === 'cost_target' ? targetM3 : null,
   };
 }
 

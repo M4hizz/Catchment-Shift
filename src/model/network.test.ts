@@ -4,6 +4,7 @@ import {
   createDefaultSiteConfigs,
   findRoofBReuseThreshold,
   optimizeMixedRetrofit,
+  searchMixedRetrofit,
   simulateNetwork,
   tankAssignmentToPlan,
   type RetrofitPlan,
@@ -37,6 +38,7 @@ describe('persistent multi-storm drainage network', () => {
     expect(simCB.storm2CaptureM3).toBeCloseTo(27.982, 3);
     expect(simCB.totalCapturedOnceM3).toBeCloseTo(144, 4);
     expect(simCB.waterBalanceErrorM3).toBeLessThan(1e-9);
+    expect(simCB.steps[1].routes.some((route) => route.id === 'route-B-reuse' && route.volumeM3 === 24)).toBe(true);
 
     // Check free capacity right after the dry gap (before Storm 2)
     const afterGapCB = simCB.steps[1].sites;
@@ -91,6 +93,43 @@ describe('persistent multi-storm drainage network', () => {
     );
     expect(optNoC.leastOutlet.plan.controls.C).toBe('none');
     expect(optNoC.mostReused.plan.controls.C).toBe('none');
+  });
+
+  it('searches each objective within budget and reports an infeasible runoff target', () => {
+    const sites = createDefaultSiteConfigs();
+    const onProgress: number[] = [];
+    const leastRunoff = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'least_runoff', null, (count) => onProgress.push(count));
+    const mostReused = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'most_reused', null);
+    const costTarget = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'cost_target', 1);
+    const impossible = searchMixedRetrofit(sites, RAINFALL_DATASETS.planning_oct, 80000, true, 'cost_target', 100000);
+
+    expect(leastRunoff.winner?.upfrontEstimateUsd).toBeLessThanOrEqual(80000);
+    expect(mostReused.winner?.upfrontEstimateUsd).toBeLessThanOrEqual(80000);
+    expect(costTarget.winner?.upfrontEstimateUsd).toBeLessThanOrEqual(80000);
+    expect(costTarget.runoffReductionM3).toBeGreaterThanOrEqual(1);
+    expect(impossible.winner).toBeNull();
+    expect(impossible.runoffReductionM3).toBeNull();
+    expect(impossible.maximumRunoffReductionM3).toBeLessThan(100000);
+    expect(leastRunoff.testedCount).toBeGreaterThan(0);
+    expect(onProgress.length).toBeGreaterThan(0);
+
+    const excludedC = { ...sites, C: { ...sites.C, available: false } };
+    const constrained = searchMixedRetrofit(excludedC, RAINFALL_DATASETS.planning_oct, 80000, true, 'least_runoff', null);
+    expect(constrained.winner?.plan.controls.C).toBe('none');
+  });
+
+  it('uses modeled drainage labels for Oakville route evidence', () => {
+    const sites = createDefaultSiteConfigs('oakville');
+    const sim = simulateNetwork(
+      sites,
+      { controls: { A: 'none', B: 'none', C: 'none', D: 'none' }, installRainGarden: false },
+      RAINFALL_DATASETS.planning_oct,
+      true,
+    );
+    const labels = sim.steps.flatMap((step) => step.routes.map((route) => `${route.fromLabel} ${route.toLabel} ${route.evidenceLabel}`)).join(' ');
+    expect(labels).toContain('Modeled drainage');
+    expect(labels).not.toContain('CB-61879');
+    expect(labels).not.toContain('CB-56838');
   });
 
   it('replays locked plans on the unseen blind validation period cleanly', () => {

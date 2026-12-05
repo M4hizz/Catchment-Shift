@@ -88,9 +88,11 @@ export interface BlockDrainageGeometry {
   readonly gardenZoneRingMeters: Ring2D;
   readonly gardenZoneCenterMeters: Point2D;
   readonly southBasinCenterMeters: Point2D;
-  readonly southBasinElevM: number;
+  readonly southBasinElevM: number | null;
   readonly northOutletCenterMeters: Point2D;
-  readonly northOutletElevM: number;
+  readonly northOutletElevM: number | null;
+  readonly southBasinLabel: string;
+  readonly northOutletLabel: string;
 }
 
 export interface FootprintGeometryDataset {
@@ -242,9 +244,11 @@ export function buildSchematicGeometry(
       gardenZoneRingMeters: makeRectRing(gardenCenter[0], gardenCenter[1], 24, 15),
       gardenZoneCenterMeters: gardenCenter,
       southBasinCenterMeters: [allBounds.maxX - 10, allBounds.minY + 20],
-      southBasinElevM: 206.31,
+      southBasinElevM: null,
       northOutletCenterMeters: [allBounds.maxX + 20, allBounds.maxY],
-      northOutletElevM: 202.05,
+      northOutletElevM: null,
+      southBasinLabel: roofs[0]?.objectId === 174791 ? 'CB-61879' : 'Modeled drainage',
+      northOutletLabel: roofs[0]?.objectId === 174791 ? 'Outlet O-NE' : 'Modeled outlet',
     },
     boundsMeters: allBounds,
   };
@@ -382,9 +386,11 @@ export function loadFootprintGeometry(
       gardenZoneRingMeters,
       gardenZoneCenterMeters: gardenCenter,
       southBasinCenterMeters: southBasinPos,
-      southBasinElevM: cbSouth?.elevationM ?? 206.31,
+      southBasinElevM: cbSouth?.elevationM ?? null,
       northOutletCenterMeters: northOutletPos,
-      northOutletElevM: cbNorth?.elevationM ?? 202.05,
+      northOutletElevM: cbNorth?.elevationM ?? null,
+      southBasinLabel: cbSouth ? `CB-${cbSouth.assetId}` : 'Modeled drainage',
+      northOutletLabel: cbNorth ? `Outlet O-NE · CB-${cbNorth.assetId}` : 'Modeled outlet',
     },
     boundsMeters,
   };
@@ -442,9 +448,11 @@ export function loadCityGeometry(cityId: CityId): FootprintGeometryDataset {
       gardenZoneRingMeters,
       gardenZoneCenterMeters: gardenCenter,
       southBasinCenterMeters: southBasin,
-      southBasinElevM: 94.2,
+      southBasinElevM: null,
       northOutletCenterMeters: northOutlet,
-      northOutletElevM: 91.8,
+      northOutletElevM: null,
+      southBasinLabel: 'Modeled drainage',
+      northOutletLabel: 'Modeled outlet',
     },
   };
 }
