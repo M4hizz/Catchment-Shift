@@ -409,10 +409,14 @@ export class DrainageNeighborhoodCanvas {
     const contours = this.dataset.contextContours ?? [];
     if (!visible || contours.length === 0) return;
 
+    const elevations = contours.map((contour) => contour.elevationM);
+    const elevationMidpoint = (Math.min(...elevations) + Math.max(...elevations)) / 2;
     ctx.save();
     ctx.lineWidth = 0.85;
     for (const c of contours) {
-      ctx.strokeStyle = c.elevationM >= 208 ? 'rgba(78, 123, 108, 0.34)' : 'rgba(109, 133, 119, 0.25)';
+      ctx.strokeStyle = c.elevationM >= elevationMidpoint
+        ? 'rgba(78, 123, 108, 0.34)'
+        : 'rgba(109, 133, 119, 0.25)';
       for (const path of c.pathsMeters) {
         ctx.beginPath();
         path.forEach((pt, idx) => {

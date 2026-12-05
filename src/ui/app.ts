@@ -1501,6 +1501,7 @@ export class CatchmentShiftApp {
         <div><span class="key-swatch" style="background:#16a34a"></span><strong>Green:</strong> Rain garden (G1)</div>
         <div class="drawer-note">
           <strong>Route evidence:</strong> Solid = mapped asset · Dashed = terrain-inferred slope · Dotted = <em>assumed roof connection</em>.<br/><br/>
+          <strong>Terrain source:</strong> <a href="${city.terrainSourceUrl}" target="_blank" rel="noreferrer noopener">${city.terrainSourceLabel}</a><br/>
           <strong>${city.name} source:</strong> <a href="${city.sourceUrl}" target="_blank" rel="noreferrer noopener">${city.sourceLabel}</a>
         </div>
       `;

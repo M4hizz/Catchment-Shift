@@ -18,6 +18,8 @@ export interface CityScenarioConfig {
   readonly blockLabel: string;
   readonly sourceLabel: string;
   readonly sourceUrl: string;
+  readonly terrainSourceLabel: string;
+  readonly terrainSourceUrl: string;
   readonly roofs: readonly RoofScenarioConfig[];
 }
 
@@ -137,6 +139,8 @@ export const CITIES: Record<CityId, CityScenarioConfig> = {
     blockLabel: 'Williams Pkwy & Chrysler Dr',
     sourceLabel: 'City of Brampton ArcGIS (footprints, streets, catch basins, 1m contours)',
     sourceUrl: SCENARIO_DEFAULTS.dataSourceUrl,
+    terrainSourceLabel: 'City of Brampton ArcGIS 1 m contour lines',
+    terrainSourceUrl: 'https://services3.arcgis.com/rl7ACuZkiFsmDA2g/arcgis/rest/services/Contour_Lines/FeatureServer/0',
     roofs: BRAMPTON_ROOFS,
   },
   oakville: {
@@ -145,6 +149,8 @@ export const CITIES: Record<CityId, CityScenarioConfig> = {
     blockLabel: 'Speers Rd & Cross Ave',
     sourceLabel: 'OpenStreetMap / Overpass (Oakville commercial block footprints & streets)',
     sourceUrl: 'https://www.openstreetmap.org/#map=16/43.4500/-79.6830',
+    terrainSourceLabel: 'Town of Oakville / Region of Halton contour lines',
+    terrainSourceUrl: 'https://services5.arcgis.com/QJebCdoMf4PF8fJP/arcgis/rest/services/Contours/FeatureServer/0',
     roofs: OAKVILLE_ROOFS,
   },
 };

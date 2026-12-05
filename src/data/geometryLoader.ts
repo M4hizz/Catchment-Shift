@@ -405,6 +405,11 @@ export function loadCityGeometry(cityId: CityId): FootprintGeometryDataset {
     candidates: Array<{ objectId: number; rings: readonly (readonly (readonly number[])[])[] }>;
     contextBuildings: Array<{ objectId: number; rings: readonly (readonly (readonly number[])[])[] }>;
     streets: Array<{ objectId: number; name: string; paths: readonly (readonly (readonly number[])[])[] }>;
+    contours?: Array<{
+      objectId: number;
+      elevationM: number;
+      paths: readonly (readonly (readonly number[])[])[];
+    }>;
   };
 
   const payloads: BundledFootprintsPayload = {
@@ -414,7 +419,7 @@ export function loadCityGeometry(cityId: CityId): FootprintGeometryDataset {
     buildings: oak.contextBuildings,
     streets: oak.streets,
     catchBasins: [],
-    contours: [],
+    contours: oak.contours ?? [],
   };
 
   const ds = loadFootprintGeometry(CITIES.oakville.roofs, payloads, ctx);
@@ -436,7 +441,7 @@ export function loadCityGeometry(cityId: CityId): FootprintGeometryDataset {
 
   return {
     ...ds,
-    viewLabel: 'Real Oakville building footprints',
+    viewLabel: 'Real Oakville building footprints and contours',
     boundsMeters: computeBounds([
       ...Object.values(ds.footprints).flatMap((fp) => fp.ringsMeters),
       pavedLotRingMeters,

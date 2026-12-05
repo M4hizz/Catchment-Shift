@@ -16,11 +16,14 @@ describe('geometryLoader', () => {
     }
   });
 
-  it('loads real bundled Oakville building footprints and streets offline', () => {
+  it('loads real bundled Oakville footprints, streets, and terrain contours offline', () => {
     const oakville = loadCityGeometry('oakville');
     expect(oakville.mode).toBe('real');
-    expect(oakville.viewLabel).toBe('Real Oakville building footprints');
+    expect(oakville.viewLabel).toBe('Real Oakville building footprints and contours');
     expect(oakville.contextStreets.length).toBeGreaterThan(0);
+    expect(oakville.contextContours.length).toBeGreaterThan(0);
+    expect(oakville.contextContours.every((contour) => Number.isFinite(contour.elevationM))).toBe(true);
+    expect(oakville.contextContours.some((contour) => contour.pathsMeters.some((path) => path.length >= 2))).toBe(true);
     expect(oakville.footprints.A.ringsMeters[0].length).toBeGreaterThanOrEqual(4);
     expect(oakville.blockDrainage.southBasinLabel).toBe('Modeled drainage');
     expect(oakville.blockDrainage.southBasinElevM).toBeNull();
