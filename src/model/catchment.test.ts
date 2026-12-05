@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { SCENARIO_DEFAULTS, SCENARIO_ROOFS } from '../data/scenario';
 import {
   BASELINE_LAYOUT,
+  analyzeShareThreshold,
+  computeExclusionLoss,
   evaluateComparison,
   evaluateLayout,
   generateCandidateLayouts,
+  selectBiggestRoofsBaseline,
   solveOptimalLayout,
   type RoofAssumption,
 } from './catchment';
@@ -14,6 +17,7 @@ const DEFAULT_ROOFS: RoofAssumption[] = SCENARIO_ROOFS.map((roof) => ({
   objectId: roof.objectId,
   areaM2: roof.areaM2,
   connectableShare: roof.defaultConnectableShare,
+  available: true,
 }));
 
 const DEFAULT_PARAMS = {
@@ -30,20 +34,24 @@ describe('catchment model', () => {
     }
   });
 
-  it('matches expected 10 mm baseline, optimized, roof C, and runoff totals', () => {
+  it('matches expected 10 mm baseline, optimized, unused capacity, and roof C totals', () => {
     const comparison = evaluateComparison(DEFAULT_ROOFS, 10, 10, DEFAULT_PARAMS);
+    expect(comparison.eligible).toBe(true);
+    if (!comparison.eligible) return;
 
     expect(comparison.baselineFinal.totalRunoffM3).toBeCloseTo(476.676, 6);
     expect(comparison.optimizedFinal.totalRunoffM3).toBeCloseTo(476.676, 6);
 
     expect(comparison.baselineFinal.assignment).toEqual(BASELINE_LAYOUT);
     expect(comparison.baselineFinal.totalCapturedM3).toBeCloseTo(68.6646, 6);
+    expect(comparison.baselineFinal.unusedCapacityM3).toBeCloseTo(51.3354, 6);
 
     expect(comparison.optimizedFinal.assignment).toEqual({
       primary: 'C',
       secondary: 'D',
     });
     expect(comparison.optimizedFinal.totalCapturedM3).toBeCloseTo(120, 6);
+    expect(comparison.optimizedFinal.unusedCapacityM3).toBeCloseTo(0, 6);
     expect(comparison.captureDifferenceFinalM3).toBeCloseTo(51.3354, 6);
     expect(comparison.isTieFinal).toBe(false);
 
@@ -58,6 +66,8 @@ describe('catchment model', () => {
 
   it('ties at 30 mm with 120 m3 captured and retains baseline on tie-break', () => {
     const comparison = evaluateComparison(DEFAULT_ROOFS, 30, 30, DEFAULT_PARAMS);
+    expect(comparison.eligible).toBe(true);
+    if (!comparison.eligible) return;
 
     expect(comparison.baselineFinal.totalCapturedM3).toBeCloseTo(120, 6);
     expect(comparison.optimizedFinal.totalCapturedM3).toBeCloseTo(120, 6);
@@ -68,10 +78,13 @@ describe('catchment model', () => {
 
   it('handles 0 mm rainfall cleanly with no NaN or invalid percentages', () => {
     const comparison = evaluateComparison(DEFAULT_ROOFS, 0, 0, DEFAULT_PARAMS);
+    expect(comparison.eligible).toBe(true);
+    if (!comparison.eligible) return;
 
     expect(comparison.baselineFinal.totalRunoffM3).toBe(0);
     expect(comparison.baselineFinal.totalCapturedM3).toBe(0);
     expect(comparison.optimizedFinal.totalCapturedM3).toBe(0);
+    expect(comparison.baselineFinal.unusedCapacityM3).toBe(120);
     expect(comparison.baselineFinal.fillRatio).toBe(0);
     expect(comparison.optimizedFinal.fillRatio).toBe(0);
     expect(comparison.isTieFinal).toBe(true);
@@ -101,20 +114,80 @@ describe('catchment model', () => {
     }
   });
 
-  it('recalculates optimal layout when connectable share changes and keeps fixed playback progress', () => {
-    const modifiedRoofs: RoofAssumption[] = DEFAULT_ROOFS.map((roof) =>
-      roof.id === 'A' ? { ...roof, connectableShare: 0.95 } : roof,
+  it('excludes unavailable roofs from baseline and optimizer, selecting D×2 + B×1 (100.8 m³) when C is excluded at 10 mm', () => {
+    const withoutC: RoofAssumption[] = DEFAULT_ROOFS.map((roof) =>
+      roof.id === 'C' ? { ...roof, available: false } : roof,
     );
 
-    const opt = solveOptimalLayout(modifiedRoofs, 10, DEFAULT_PARAMS);
-    expect(opt.assignment.primary).toBe('A');
-    expect(opt.totalCapturedM3).toBeCloseTo(120, 6);
+    const comparison = evaluateComparison(withoutC, 10, 10, DEFAULT_PARAMS);
+    expect(comparison.eligible).toBe(true);
+    if (!comparison.eligible) return;
 
-    const midStorm = evaluateComparison(modifiedRoofs, 10, 4, DEFAULT_PARAMS);
-    expect(midStorm.baselinePlayback.totalRunoffM3).toBeCloseTo(
-      midStorm.optimizedPlayback.totalRunoffM3,
-      9,
+    expect(comparison.baselineAssignment).toEqual({ primary: 'A', secondary: 'B' });
+    expect(comparison.optimizedAssignment).toEqual({ primary: 'D', secondary: 'B' });
+    expect(comparison.optimizedFinal.totalCapturedM3).toBeCloseTo(100.7505, 4);
+    expect(comparison.captureDifferenceFinalM3).toBeCloseTo(32.0859, 4);
+
+    const loss = computeExclusionLoss(withoutC, 'C', 10, DEFAULT_PARAMS);
+    expect(loss).not.toBeNull();
+    expect(loss!.lossM3).toBeCloseTo(19.2495, 4);
+
+    // Excluding A shifts baseline to the two largest remaining eligible roofs (B and C)
+    const withoutA: RoofAssumption[] = DEFAULT_ROOFS.map((roof) =>
+      roof.id === 'A' ? { ...roof, available: false } : roof,
     );
-    expect(midStorm.optimizedPlayback.assignment).toEqual(midStorm.optimizedFinal.assignment);
+    expect(selectBiggestRoofsBaseline(withoutA)).toEqual({ primary: 'B', secondary: 'C' });
+  });
+
+  it('returns an ineligible state when fewer than two roofs are available', () => {
+    const onlyOneAvailable: RoofAssumption[] = DEFAULT_ROOFS.map((roof) => ({
+      ...roof,
+      available: roof.id === 'D',
+    }));
+
+    expect(selectBiggestRoofsBaseline(onlyOneAvailable)).toBeNull();
+    expect(solveOptimalLayout(onlyOneAvailable, 10, DEFAULT_PARAMS)).toBeNull();
+
+    const comparison = evaluateComparison(onlyOneAvailable, 10, 10, DEFAULT_PARAMS);
+    expect(comparison.eligible).toBe(false);
+    expect(comparison.eligibleCount).toBe(1);
+    if (!comparison.eligible) {
+      expect(comparison.emptyEvaluation.totalCapturedM3).toBe(0);
+    }
+
+    const threshold = analyzeShareThreshold(onlyOneAvailable, 'D', 10, DEFAULT_PARAMS);
+    expect(threshold.kind).toBe('insufficient_sites');
+  });
+
+  it('detects the ~60% threshold for roof C at 10 mm and switches to D×2 + C×1 (104.7 m³) at 50%', () => {
+    const roofsAt50: RoofAssumption[] = DEFAULT_ROOFS.map((roof) =>
+      roof.id === 'C' ? { ...roof, connectableShare: 0.5 } : roof,
+    );
+
+    const opt50 = solveOptimalLayout(roofsAt50, 10, DEFAULT_PARAMS);
+    expect(opt50).not.toBeNull();
+    expect(opt50!.assignment).toEqual({ primary: 'D', secondary: 'C' });
+    expect(opt50!.totalCapturedM3).toBeCloseTo(104.7325, 4);
+
+    const threshold = analyzeShareThreshold(DEFAULT_ROOFS, 'C', 10, DEFAULT_PARAMS);
+    expect(threshold.kind).toBe('threshold');
+    if (threshold.kind === 'threshold') {
+      expect(threshold.belowMaxPct).toBe(60);
+      expect(threshold.aboveMinPct).toBe(61);
+      expect(threshold.belowAssignment).toEqual({ primary: 'D', secondary: 'C' });
+      expect(threshold.aboveAssignment).toEqual({ primary: 'C', secondary: 'D' });
+      expect(threshold.secondTankTargetBelow).toBe('D');
+      expect(threshold.secondTankTargetAbove).toBe('C');
+    }
+
+    // When C is unavailable, threshold reports unavailable state with exclusion loss
+    const withoutC: RoofAssumption[] = DEFAULT_ROOFS.map((roof) =>
+      roof.id === 'C' ? { ...roof, available: false } : roof,
+    );
+    const unavailableThreshold = analyzeShareThreshold(withoutC, 'C', 10, DEFAULT_PARAMS);
+    expect(unavailableThreshold.kind).toBe('unavailable');
+    if (unavailableThreshold.kind === 'unavailable') {
+      expect(unavailableThreshold.lossIfExcludedM3).toBeCloseTo(19.2495, 4);
+    }
   });
 });

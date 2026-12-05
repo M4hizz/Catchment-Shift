@@ -1,17 +1,18 @@
 import { loadFootprintGeometry, type FootprintGeometryDataset } from '../data/geometryLoader';
 import { SCENARIO_DEFAULTS, SCENARIO_ROOFS, type RoofId } from '../data/scenario';
 import {
-  BASELINE_LAYOUT,
+  analyzeShareThreshold,
   clampRainfall,
   clampShare,
+  computeExclusionLoss,
   evaluateComparison,
   formatLayoutLabel,
   isSameLayout,
-  type ComparisonEvaluation,
-  type LayoutEvaluation,
+  type ComparisonResult,
   type RoofAssumption,
   type RoofEvaluation,
   type TankAssignment,
+  type ThresholdInsight,
 } from '../model/catchment';
 import { FootprintMapCanvas, type TankMoveTransition } from './mapRenderer';
 
@@ -19,6 +20,7 @@ interface AppState {
   finalRainfallMm: number;
   playbackRainfallMm: number;
   sharesByRoof: Record<RoofId, number>;
+  availableByRoof: Record<RoofId, boolean>;
   selectedRoofId: RoofId;
   hoveredRoofId: RoofId | null;
   isOptimizedRevealed: boolean;
@@ -27,8 +29,10 @@ interface AppState {
   tankMoveTransition: TankMoveTransition | null;
 }
 
-const STORM_ANIMATION_MS = 2200;
-const TANK_MOVE_MS = 700;
+const STORM_ANIMATION_MS = 1750;
+const TANK_MOVE_OPTIMIZE_MS = 650;
+const TANK_MOVE_EDIT_MS = 420;
+const ROOF_ORDER: readonly RoofId[] = ['A', 'B', 'C', 'D'];
 
 function formatM3(value: number, decimals = 1): string {
   return `${value.toFixed(decimals)} m³`;
@@ -42,13 +46,28 @@ function createInitialShares(): Record<RoofId, number> {
   return shares;
 }
 
-function buildRoofAssumptions(sharesByRoof: Record<RoofId, number>): RoofAssumption[] {
+function createInitialAvailability(): Record<RoofId, boolean> {
+  return { A: true, B: true, C: true, D: true };
+}
+
+function buildRoofAssumptions(
+  sharesByRoof: Record<RoofId, number>,
+  availableByRoof: Record<RoofId, boolean>,
+): RoofAssumption[] {
   return SCENARIO_ROOFS.map((roof) => ({
     id: roof.id,
     objectId: roof.objectId,
     areaM2: roof.areaM2,
     connectableShare: sharesByRoof[roof.id],
+    available: availableByRoof[roof.id],
   }));
+}
+
+function formatUnusedCapacity(unusedM3: number, capacityM3: number): { text: string; isFull: boolean } {
+  if (capacityM3 > 0 && unusedM3 <= 0.05) {
+    return { text: 'All three tanks full', isFull: true };
+  }
+  return { text: `${unusedM3.toFixed(1)} m³ unused`, isFull: false };
 }
 
 export class CatchmentShiftApp {
@@ -60,38 +79,40 @@ export class CatchmentShiftApp {
   private optimizedCanvas!: FootprintMapCanvas;
   private stormRafId: number | null = null;
   private moveRafId: number | null = null;
+  private ambientRafId: number | null = null;
 
-  // DOM references updated without rebuilding the whole tree on slider drags
   private runStormBtn!: HTMLButtonElement;
   private optimizeBtn!: HTMLButtonElement;
   private resetBtn!: HTMLButtonElement;
   private rainSlider!: HTMLInputElement;
-  private rainValueEl!: HTMLElement;
+  private rainReadoutEl!: HTMLElement;
   private preset10Btn!: HTMLButtonElement;
   private preset30Btn!: HTMLButtonElement;
-  private stormProgressTextEl!: HTMLElement;
-  private stormProgressFillEl!: HTMLElement;
-  private deltaBannerEl!: HTMLElement;
+  private stormStatusEl!: HTMLElement;
+  private deltaReadoutEl!: HTMLElement;
 
   private baselineAssignmentEl!: HTMLElement;
   private baselineCapturedEl!: HTMLElement;
-  private baselineUncapturedEl!: HTMLElement;
+  private baselineUnusedEl!: HTMLElement;
+  private baselineNoticeEl!: HTMLElement;
+  private baselineNoticeTextEl!: HTMLElement;
+
   private optimizedAssignmentEl!: HTMLElement;
   private optimizedCapturedEl!: HTMLElement;
-  private optimizedUncapturedEl!: HTMLElement;
-  private optimizedOverlayEl!: HTMLElement;
-  private overlayOptimizeBtn!: HTMLButtonElement;
+  private optimizedUnusedEl!: HTMLElement;
+  private optimizedPromptEl!: HTMLElement;
+  private optimizedNoticeEl!: HTMLElement;
+  private optimizedNoticeTextEl!: HTMLElement;
 
   private roofTabs: Record<RoofId, HTMLButtonElement> = {} as Record<RoofId, HTMLButtonElement>;
   private inspectorTitleEl!: HTMLElement;
   private inspectorMetaEl!: HTMLElement;
+  private exclusionNoteEl!: HTMLElement;
+  private availableCheckbox!: HTMLInputElement;
   private shareSlider!: HTMLInputElement;
-  private shareValueEl!: HTMLElement;
-  private inspectorRunoffEl!: HTMLElement;
-  private inspectorConnectedBaselineEl!: HTMLElement;
-  private inspectorBaselineBoxEl!: HTMLElement;
-  private inspectorOptimizedBoxEl!: HTMLElement;
-  private inspectorNoteEl!: HTMLElement;
+  private sharePctEl!: HTMLElement;
+  private flowBoxEl!: HTMLElement;
+  private verifyBoxEl!: HTMLElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -100,6 +121,7 @@ export class CatchmentShiftApp {
       finalRainfallMm: SCENARIO_DEFAULTS.rainfallMm,
       playbackRainfallMm: 0,
       sharesByRoof: createInitialShares(),
+      availableByRoof: createInitialAvailability(),
       selectedRoofId: 'C',
       hoveredRoofId: null,
       isOptimizedRevealed: false,
@@ -115,155 +137,137 @@ export class CatchmentShiftApp {
   }
 
   private renderShell(): void {
-    const viewBadgeClass =
-      this.geometry.mode === 'schematic' ? 'view-pill view-pill--schematic' : 'view-pill';
-    const viewBadgeText =
-      this.geometry.mode === 'schematic' ? 'Schematic view' : 'Offline bundled footprints';
+    const schematicTag =
+      this.geometry.mode === 'schematic'
+        ? `<span class="schematic-tag">Schematic view</span>`
+        : '';
 
     this.root.innerHTML = `
       <div class="shell">
         <header class="app-header">
           <div class="brand-block">
             <h1>Catchment Shift</h1>
-            <p class="brand-subtitle">Place three tanks. Compare how much rain they capture.</p>
+            <p class="brand-subtitle">Same storm, same three 40 m³ tanks, different roof placement.</p>
           </div>
           <div class="meta-block">
-            <div class="meta-copy">Real building footprints · Example storm and drainage assumptions.</div>
-            <div class="meta-links">
-              <span class="${viewBadgeClass}">${viewBadgeText}</span>
-              <a href="${SCENARIO_DEFAULTS.dataSourceUrl}" target="_blank" rel="noreferrer noopener">
-                ${SCENARIO_DEFAULTS.dataSourceLabel}
-              </a>
-            </div>
+            ${schematicTag}
+            <span>Real Brampton footprints (area proxy) · Editable storm &amp; drainage assumptions</span>
+            <a href="${SCENARIO_DEFAULTS.dataSourceUrl}" target="_blank" rel="noreferrer noopener">
+              City of Brampton GIS data
+            </a>
           </div>
         </header>
 
-        <section class="controls-bar" aria-label="Storm and placement controls">
-          <div class="action-buttons">
+        <section class="toolbar" aria-label="Storm and placement controls">
+          <div class="toolbar-actions">
             <button type="button" id="btn-run-storm" class="btn btn--primary">Run storm</button>
-            <button type="button" id="btn-optimize" class="btn btn--accent">Optimize placement</button>
+            <button type="button" id="btn-optimize" class="btn btn--optimize">Optimize placement</button>
             <button type="button" id="btn-reset" class="btn">Reset</button>
           </div>
-          <div class="rain-controls">
-            <div class="rain-slider-group">
-              <label for="rain-slider">Storm rainfall</label>
-              <input
-                id="rain-slider"
-                type="range"
-                min="${SCENARIO_DEFAULTS.minRainfallMm}"
-                max="${SCENARIO_DEFAULTS.maxRainfallMm}"
-                step="1"
-                value="${this.state.finalRainfallMm}"
-              />
-              <span id="rain-value" class="rain-value"></span>
-            </div>
-            <div class="presets-group" role="group" aria-label="Rainfall presets">
-              <button type="button" id="btn-preset-10" class="btn btn--preset">10 mm</button>
-              <button type="button" id="btn-preset-30" class="btn btn--preset">30 mm</button>
-            </div>
-          </div>
-        </section>
 
-        <section class="comparison-strip" aria-live="polite">
-          <div class="storm-progress-info">
-            <span id="storm-progress-text"></span>
-            <div class="storm-progress-bar" aria-hidden="true">
-              <div id="storm-progress-fill" class="storm-progress-fill"></div>
-            </div>
+          <div class="toolbar-rain">
+            <label for="rain-slider">Rainfall</label>
+            <input
+              id="rain-slider"
+              type="range"
+              min="${SCENARIO_DEFAULTS.minRainfallMm}"
+              max="${SCENARIO_DEFAULTS.maxRainfallMm}"
+              step="1"
+              value="${this.state.finalRainfallMm}"
+            />
+            <span id="rain-readout" class="rain-readout"></span>
+            <button type="button" id="btn-preset-10" class="btn btn--preset">10 mm</button>
+            <button type="button" id="btn-preset-30" class="btn btn--preset">30 mm</button>
           </div>
-          <div id="delta-banner" class="delta-banner"></div>
-          <div class="legend-group" aria-label="Map legend">
-            <span class="legend-item"><span class="swatch swatch--cyan"></span>Stored water (40 m³/tank)</span>
-            <span class="legend-item"><span class="swatch swatch--amber"></span>Uncaptured runoff / overflow</span>
+
+          <div class="toolbar-summary" aria-live="polite">
+            <span id="storm-status" class="storm-status-text"></span>
+            <span id="delta-readout" class="delta-readout"></span>
+            <div class="legend-inline" aria-label="Map legend">
+              <span class="legend-item"><span class="swatch swatch--blue"></span>Captured</span>
+              <span class="legend-item"><span class="swatch swatch--amber"></span>Bypass / overflow</span>
+            </div>
           </div>
         </section>
 
         <main class="cards-grid">
           <article class="plan-card" aria-label="Biggest roofs first plan">
             <div class="plan-card-header">
-              <div class="plan-title-row">
+              <div class="plan-title-group">
                 <h2>Biggest roofs first</h2>
-                <div id="baseline-assignment" class="plan-assignment-tag"></div>
+                <span id="baseline-assignment" class="plan-assignment"></span>
               </div>
-              <div class="plan-metrics">
-                <div class="metric-captured">
-                  <span id="baseline-captured" class="metric-value"></span>
-                  <span class="metric-label">Modeled capture</span>
-                </div>
-                <div class="metric-uncaptured">
-                  <span id="baseline-uncaptured" class="metric-value"></span>
-                  <span class="metric-label">Uncaptured</span>
-                </div>
+              <div class="plan-totals">
+                <span id="baseline-captured" class="capture-total"></span>
+                <span id="baseline-unused" class="unused-total"></span>
               </div>
             </div>
             <div class="map-frame">
-              <canvas id="canvas-baseline" class="map-canvas" aria-label="Baseline tank placement map"></canvas>
+              <canvas id="canvas-baseline" class="map-canvas" tabindex="0" aria-label="Biggest roofs first rooftop map"></canvas>
+              <div id="baseline-notice" class="map-notice-banner" hidden>
+                <strong>Placement paused</strong>
+                <p id="baseline-notice-text"></p>
+              </div>
             </div>
           </article>
 
-          <article class="plan-card plan-card--optimized" aria-label="Optimized placement plan">
+          <article class="plan-card" aria-label="Optimized placement plan">
             <div class="plan-card-header">
-              <div class="plan-title-row">
+              <div class="plan-title-group">
                 <h2>Optimized placement</h2>
-                <div id="optimized-assignment" class="plan-assignment-tag"></div>
+                <span id="optimized-assignment" class="plan-assignment"></span>
               </div>
-              <div class="plan-metrics">
-                <div class="metric-captured">
-                  <span id="optimized-captured" class="metric-value"></span>
-                  <span class="metric-label">Modeled capture</span>
-                </div>
-                <div class="metric-uncaptured">
-                  <span id="optimized-uncaptured" class="metric-value"></span>
-                  <span class="metric-label">Uncaptured</span>
-                </div>
+              <div class="plan-totals">
+                <span id="optimized-captured" class="capture-total"></span>
+                <span id="optimized-unused" class="unused-total"></span>
               </div>
             </div>
             <div class="map-frame">
-              <canvas id="canvas-optimized" class="map-canvas" aria-label="Optimized tank placement map"></canvas>
-              <div id="optimized-overlay" class="map-reveal-overlay">
-                <p>Evaluate all 12 three-tank placements across roofs A–D to maximize modeled roof runoff capture.</p>
-                <button type="button" id="btn-overlay-optimize" class="btn btn--accent">Optimize placement</button>
+              <canvas id="canvas-optimized" class="map-canvas" tabindex="0" aria-label="Optimized placement rooftop map"></canvas>
+              <div id="optimized-prompt" class="map-prompt-bar">
+                <span>Click <strong>Optimize placement</strong> to move the three tanks and replay both maps.</span>
+              </div>
+              <div id="optimized-notice" class="map-notice-banner" hidden>
+                <strong>Placement paused</strong>
+                <p id="optimized-notice-text"></p>
               </div>
             </div>
           </article>
         </main>
 
-        <section class="inspector-card" aria-label="Roof inspector">
-          <div class="inspector-header">
-            <div class="inspector-title-group">
-              <h3 id="inspector-title">Roof inspector</h3>
-              <div class="roof-tabs" role="tablist" aria-label="Select roof">
+        <section class="inspector-panel" aria-label="Roof inspector">
+          <div class="inspector-top">
+            <div class="inspector-selector">
+              <h3 id="inspector-title">Roof C</h3>
+              <div class="roof-tabs" role="tablist" aria-label="Select roof A through D">
                 <button type="button" class="roof-tab" data-roof="A">Roof A</button>
                 <button type="button" class="roof-tab" data-roof="B">Roof B</button>
                 <button type="button" class="roof-tab" data-roof="C">Roof C</button>
                 <button type="button" class="roof-tab" data-roof="D">Roof D</button>
               </div>
+              <span id="exclusion-note" class="exclusion-note" hidden></span>
             </div>
             <div id="inspector-meta" class="inspector-meta"></div>
           </div>
 
-          <div class="inspector-body">
-            <div class="inspector-control-box">
-              <div class="share-slider-row">
-                <label for="share-slider"><strong>Connectable share</strong></label>
+          <div class="inspector-columns">
+            <div class="inspector-box">
+              <label class="availability-toggle">
+                <input id="toggle-available" type="checkbox" />
+                <span>Available for installation</span>
+              </label>
+              <div class="share-row">
+                <label for="share-slider">Connectable share</label>
                 <input id="share-slider" type="range" min="0" max="100" step="1" />
-                <span id="share-value" class="share-pct"></span>
+                <span id="share-pct" class="share-pct"></span>
               </div>
-              <div class="inspector-kv-grid">
-                <div class="kv-item">
-                  <span class="kv-label">Modeled runoff</span>
-                  <span id="inspector-runoff" class="kv-val"></span>
-                </div>
-                <div class="kv-item">
-                  <span class="kv-label">Max connectable</span>
-                  <span id="inspector-connectable" class="kv-val kv-val--cyan"></span>
-                </div>
-              </div>
-              <p id="inspector-note" class="inspector-note"></p>
+              <p class="plain-help">
+                Assumed share of this roof whose runoff can reach installed tanks (separate from site eligibility).
+              </p>
             </div>
 
-            <div id="inspector-baseline-box" class="inspector-plan-box"></div>
-            <div id="inspector-optimized-box" class="inspector-plan-box"></div>
+            <div id="inspector-flow-box" class="inspector-box"></div>
+            <div id="inspector-verify-box" class="inspector-box"></div>
           </div>
         </section>
       </div>
@@ -273,31 +277,33 @@ export class CatchmentShiftApp {
     this.optimizeBtn = this.root.querySelector('#btn-optimize')!;
     this.resetBtn = this.root.querySelector('#btn-reset')!;
     this.rainSlider = this.root.querySelector('#rain-slider')!;
-    this.rainValueEl = this.root.querySelector('#rain-value')!;
+    this.rainReadoutEl = this.root.querySelector('#rain-readout')!;
     this.preset10Btn = this.root.querySelector('#btn-preset-10')!;
     this.preset30Btn = this.root.querySelector('#btn-preset-30')!;
-    this.stormProgressTextEl = this.root.querySelector('#storm-progress-text')!;
-    this.stormProgressFillEl = this.root.querySelector('#storm-progress-fill')!;
-    this.deltaBannerEl = this.root.querySelector('#delta-banner')!;
+    this.stormStatusEl = this.root.querySelector('#storm-status')!;
+    this.deltaReadoutEl = this.root.querySelector('#delta-readout')!;
 
     this.baselineAssignmentEl = this.root.querySelector('#baseline-assignment')!;
     this.baselineCapturedEl = this.root.querySelector('#baseline-captured')!;
-    this.baselineUncapturedEl = this.root.querySelector('#baseline-uncaptured')!;
+    this.baselineUnusedEl = this.root.querySelector('#baseline-unused')!;
+    this.baselineNoticeEl = this.root.querySelector('#baseline-notice')!;
+    this.baselineNoticeTextEl = this.root.querySelector('#baseline-notice-text')!;
+
     this.optimizedAssignmentEl = this.root.querySelector('#optimized-assignment')!;
     this.optimizedCapturedEl = this.root.querySelector('#optimized-captured')!;
-    this.optimizedUncapturedEl = this.root.querySelector('#optimized-uncaptured')!;
-    this.optimizedOverlayEl = this.root.querySelector('#optimized-overlay')!;
-    this.overlayOptimizeBtn = this.root.querySelector('#btn-overlay-optimize')!;
+    this.optimizedUnusedEl = this.root.querySelector('#optimized-unused')!;
+    this.optimizedPromptEl = this.root.querySelector('#optimized-prompt')!;
+    this.optimizedNoticeEl = this.root.querySelector('#optimized-notice')!;
+    this.optimizedNoticeTextEl = this.root.querySelector('#optimized-notice-text')!;
 
     this.inspectorTitleEl = this.root.querySelector('#inspector-title')!;
     this.inspectorMetaEl = this.root.querySelector('#inspector-meta')!;
+    this.exclusionNoteEl = this.root.querySelector('#exclusion-note')!;
+    this.availableCheckbox = this.root.querySelector('#toggle-available')!;
     this.shareSlider = this.root.querySelector('#share-slider')!;
-    this.shareValueEl = this.root.querySelector('#share-value')!;
-    this.inspectorRunoffEl = this.root.querySelector('#inspector-runoff')!;
-    this.inspectorConnectedBaselineEl = this.root.querySelector('#inspector-connectable')!;
-    this.inspectorBaselineBoxEl = this.root.querySelector('#inspector-baseline-box')!;
-    this.inspectorOptimizedBoxEl = this.root.querySelector('#inspector-optimized-box')!;
-    this.inspectorNoteEl = this.root.querySelector('#inspector-note')!;
+    this.sharePctEl = this.root.querySelector('#share-pct')!;
+    this.flowBoxEl = this.root.querySelector('#inspector-flow-box')!;
+    this.verifyBoxEl = this.root.querySelector('#inspector-verify-box')!;
 
     for (const roof of SCENARIO_ROOFS) {
       this.roofTabs[roof.id] = this.root.querySelector(`.roof-tab[data-roof="${roof.id}"]`)!;
@@ -322,13 +328,19 @@ export class CatchmentShiftApp {
     resizeObserver.observe(baselineEl.parentElement!);
     resizeObserver.observe(optimizedEl.parentElement!);
 
-    this.attachCanvasInteractions(baselineEl, () => BASELINE_LAYOUT);
-    this.attachCanvasInteractions(optimizedEl, () => this.evaluateCurrent().optimizedFinal.assignment);
+    this.attachCanvasInteractions(baselineEl, () => {
+      const cmp = this.evaluateCurrent();
+      return cmp.eligible ? cmp.baselineAssignment : null;
+    });
+    this.attachCanvasInteractions(optimizedEl, () => {
+      const cmp = this.evaluateCurrent();
+      return cmp.eligible && this.state.isOptimizedRevealed ? cmp.optimizedAssignment : null;
+    });
   }
 
   private attachCanvasInteractions(
     canvasEl: HTMLCanvasElement,
-    getAssignment: () => TankAssignment,
+    getAssignment: () => TankAssignment | null,
   ): void {
     const canvasRenderer =
       canvasEl.id === 'canvas-baseline' ? this.baselineCanvas : this.optimizedCanvas;
@@ -337,6 +349,19 @@ export class CatchmentShiftApp {
       const hit = canvasRenderer.hitTest(event.clientX, event.clientY, getAssignment());
       if (hit) {
         this.state.selectedRoofId = hit;
+        this.updateUI();
+      }
+    });
+
+    canvasEl.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        event.preventDefault();
+        const idx = ROOF_ORDER.indexOf(this.state.selectedRoofId);
+        const nextIdx =
+          event.key === 'ArrowRight'
+            ? (idx + 1) % ROOF_ORDER.length
+            : (idx - 1 + ROOF_ORDER.length) % ROOF_ORDER.length;
+        this.state.selectedRoofId = ROOF_ORDER[nextIdx];
         this.updateUI();
       }
     });
@@ -360,8 +385,7 @@ export class CatchmentShiftApp {
 
   private bindEvents(): void {
     this.runStormBtn.addEventListener('click', () => this.startStormPlayback());
-    this.optimizeBtn.addEventListener('click', () => this.revealOptimizedPlacement());
-    this.overlayOptimizeBtn.addEventListener('click', () => this.revealOptimizedPlacement());
+    this.optimizeBtn.addEventListener('click', () => this.optimizeAndReplay());
     this.resetBtn.addEventListener('click', () => this.resetDemo());
 
     this.rainSlider.addEventListener('input', () => {
@@ -376,7 +400,25 @@ export class CatchmentShiftApp {
         this.state.selectedRoofId = roof.id;
         this.updateUI();
       });
+      this.roofTabs[roof.id].addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+          event.preventDefault();
+          const idx = ROOF_ORDER.indexOf(roof.id);
+          const nextIdx =
+            event.key === 'ArrowRight'
+              ? (idx + 1) % ROOF_ORDER.length
+              : (idx - 1 + ROOF_ORDER.length) % ROOF_ORDER.length;
+          const nextId = ROOF_ORDER[nextIdx];
+          this.state.selectedRoofId = nextId;
+          this.updateUI();
+          this.roofTabs[nextId].focus();
+        }
+      });
     }
+
+    this.availableCheckbox.addEventListener('change', () => {
+      this.setRoofAvailability(this.state.selectedRoofId, this.availableCheckbox.checked);
+    });
 
     this.shareSlider.addEventListener('input', () => {
       const pct = Number(this.shareSlider.value);
@@ -392,6 +434,10 @@ export class CatchmentShiftApp {
     if (this.moveRafId !== null) {
       cancelAnimationFrame(this.moveRafId);
       this.moveRafId = null;
+    }
+    if (this.ambientRafId !== null) {
+      cancelAnimationFrame(this.ambientRafId);
+      this.ambientRafId = null;
     }
     this.state.isPlayingStorm = false;
     this.state.tankMoveTransition = null;
@@ -411,6 +457,9 @@ export class CatchmentShiftApp {
   }
 
   private setRoofShare(roofId: RoofId, share: number): void {
+    const prevCmp = this.evaluateCurrent();
+    const prevOpt = prevCmp.eligible ? prevCmp.optimizedAssignment : null;
+
     this.stopActiveAnimations();
     this.state.sharesByRoof = {
       ...this.state.sharesByRoof,
@@ -419,10 +468,80 @@ export class CatchmentShiftApp {
     if (this.state.hasPlayedOnce) {
       this.state.playbackRainfallMm = this.state.finalRainfallMm;
     }
+
+    const nextCmp = this.evaluateCurrent();
+    const nextOpt = nextCmp.eligible ? nextCmp.optimizedAssignment : null;
+
+    if (
+      this.state.isOptimizedRevealed &&
+      prevOpt &&
+      nextOpt &&
+      !isSameLayout(prevOpt, nextOpt)
+    ) {
+      this.animateTankMoveOnly(prevOpt, nextOpt, TANK_MOVE_EDIT_MS);
+    } else {
+      this.updateUI();
+    }
+  }
+
+  private setRoofAvailability(roofId: RoofId, available: boolean): void {
+    const prevCmp = this.evaluateCurrent();
+    const prevOpt = prevCmp.eligible ? prevCmp.optimizedAssignment : null;
+
+    this.stopActiveAnimations();
+    this.state.availableByRoof = {
+      ...this.state.availableByRoof,
+      [roofId]: available,
+    };
+    if (this.state.hasPlayedOnce) {
+      this.state.playbackRainfallMm = this.state.finalRainfallMm;
+    }
+
+    const nextCmp = this.evaluateCurrent();
+    const nextOpt = nextCmp.eligible ? nextCmp.optimizedAssignment : null;
+
+    if (
+      this.state.isOptimizedRevealed &&
+      prevOpt &&
+      nextOpt &&
+      !isSameLayout(prevOpt, nextOpt)
+    ) {
+      this.animateTankMoveOnly(prevOpt, nextOpt, TANK_MOVE_EDIT_MS);
+    } else {
+      this.updateUI();
+    }
+  }
+
+  private animateTankMoveOnly(
+    from: TankAssignment,
+    to: TankAssignment,
+    durationMs: number,
+  ): void {
+    this.state.tankMoveTransition = { from, to, progress: 0 };
     this.updateUI();
+
+    const startTime = performance.now();
+    const tickMove = (now: number) => {
+      const progress = Math.min(1, (now - startTime) / durationMs);
+      this.state.tankMoveTransition = { from, to, progress };
+      this.renderMaps();
+
+      if (progress < 1) {
+        this.moveRafId = requestAnimationFrame(tickMove);
+      } else {
+        this.moveRafId = null;
+        this.state.tankMoveTransition = null;
+        this.updateUI();
+      }
+    };
+
+    this.moveRafId = requestAnimationFrame(tickMove);
   }
 
   private startStormPlayback(): void {
+    const cmp = this.evaluateCurrent();
+    if (!cmp.eligible) return;
+
     this.stopActiveAnimations();
     const targetRain = this.state.finalRainfallMm;
     this.state.isPlayingStorm = true;
@@ -456,46 +575,66 @@ export class CatchmentShiftApp {
     this.stormRafId = requestAnimationFrame(tick);
   }
 
-  private revealOptimizedPlacement(): void {
-    const previousAssignment = this.state.isOptimizedRevealed
-      ? this.evaluateCurrent().optimizedFinal.assignment
-      : BASELINE_LAYOUT;
+  /**
+   * One-click Optimize: resets tanks to empty, animates the right-side tanks
+   * from their previous sites to the calculated sites, and once settled
+   * automatically replays the same storm across both maps.
+   */
+  private optimizeAndReplay(): void {
+    const preCmp = this.evaluateCurrent();
+    if (!preCmp.eligible) {
+      this.state.isOptimizedRevealed = true;
+      this.updateUI();
+      return;
+    }
+
+    const fromAssignment = this.state.isOptimizedRevealed
+      ? preCmp.optimizedAssignment
+      : preCmp.baselineAssignment;
 
     this.stopActiveAnimations();
     this.state.isOptimizedRevealed = true;
-    const nextAssignment = this.evaluateCurrent().optimizedFinal.assignment;
+    this.state.hasPlayedOnce = true;
+    // Start replay from empty tanks
+    this.state.playbackRainfallMm = 0;
 
-    if (!isSameLayout(previousAssignment, nextAssignment)) {
-      this.state.tankMoveTransition = {
-        from: previousAssignment,
-        to: nextAssignment,
-        progress: 0,
-      };
-      this.updateUI();
+    const nextCmp = this.evaluateCurrent();
+    const toAssignment = nextCmp.eligible
+      ? nextCmp.optimizedAssignment
+      : fromAssignment;
 
-      const startTime = performance.now();
-      const tickMove = (now: number) => {
-        const progress = Math.min(1, (now - startTime) / TANK_MOVE_MS);
-        this.state.tankMoveTransition = {
-          from: previousAssignment,
-          to: nextAssignment,
-          progress,
-        };
-        this.renderMaps();
-
-        if (progress < 1) {
-          this.moveRafId = requestAnimationFrame(tickMove);
-        } else {
-          this.moveRafId = null;
-          this.state.tankMoveTransition = null;
-          this.updateUI();
-        }
-      };
-
-      this.moveRafId = requestAnimationFrame(tickMove);
-    } else {
-      this.updateUI();
+    if (isSameLayout(fromAssignment, toAssignment)) {
+      this.startStormPlayback();
+      return;
     }
+
+    this.state.tankMoveTransition = {
+      from: fromAssignment,
+      to: toAssignment,
+      progress: 0,
+    };
+    this.updateUI();
+
+    const startTime = performance.now();
+    const tickMove = (now: number) => {
+      const progress = Math.min(1, (now - startTime) / TANK_MOVE_OPTIMIZE_MS);
+      this.state.tankMoveTransition = {
+        from: fromAssignment,
+        to: toAssignment,
+        progress,
+      };
+      this.renderMaps();
+
+      if (progress < 1) {
+        this.moveRafId = requestAnimationFrame(tickMove);
+      } else {
+        this.moveRafId = null;
+        this.state.tankMoveTransition = null;
+        this.startStormPlayback();
+      }
+    };
+
+    this.moveRafId = requestAnimationFrame(tickMove);
   }
 
   private resetDemo(): void {
@@ -503,14 +642,18 @@ export class CatchmentShiftApp {
     this.state.finalRainfallMm = SCENARIO_DEFAULTS.rainfallMm;
     this.state.playbackRainfallMm = 0;
     this.state.sharesByRoof = createInitialShares();
+    this.state.availableByRoof = createInitialAvailability();
     this.state.isOptimizedRevealed = false;
     this.state.hasPlayedOnce = false;
     this.state.selectedRoofId = 'C';
     this.updateUI();
   }
 
-  private evaluateCurrent(): ComparisonEvaluation {
-    const roofs = buildRoofAssumptions(this.state.sharesByRoof);
+  private evaluateCurrent(): ComparisonResult {
+    const roofs = buildRoofAssumptions(
+      this.state.sharesByRoof,
+      this.state.availableByRoof,
+    );
     return evaluateComparison(
       roofs,
       this.state.finalRainfallMm,
@@ -519,196 +662,350 @@ export class CatchmentShiftApp {
         runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
         tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
       },
-      BASELINE_LAYOUT,
     );
   }
 
   private updateUI(): void {
-    const comparison = this.evaluateCurrent();
+    const roofs = buildRoofAssumptions(
+      this.state.sharesByRoof,
+      this.state.availableByRoof,
+    );
+    const cmp = this.evaluateCurrent();
+
+    // Controls
+    this.rainSlider.value = String(this.state.finalRainfallMm);
+    this.rainReadoutEl.textContent = `${this.state.finalRainfallMm.toFixed(0)} mm`;
+    this.preset10Btn.classList.toggle('btn--preset-active', this.state.finalRainfallMm === 10);
+    this.preset30Btn.classList.toggle('btn--preset-active', this.state.finalRainfallMm === 30);
+
+    this.runStormBtn.disabled = !cmp.eligible;
+    this.optimizeBtn.disabled = !cmp.eligible;
+    this.runStormBtn.textContent = this.state.isPlayingStorm
+      ? 'Running…'
+      : this.state.hasPlayedOnce
+        ? 'Replay storm'
+        : 'Run storm';
+
+    // Handle fewer than two eligible roofs cleanly
+    if (!cmp.eligible) {
+      const msg =
+        'A three-tank plan needs two available sites. Mark another roof available for installation to compare placements.';
+      this.stormStatusEl.textContent = `Rain: ${this.state.playbackRainfallMm.toFixed(1)} / ${this.state.finalRainfallMm.toFixed(0)} mm`;
+      this.deltaReadoutEl.className = 'delta-readout delta-readout--warn';
+      this.deltaReadoutEl.textContent = `${cmp.eligibleCount}/4 sites available (need ≥2)`;
+
+      this.baselineAssignmentEl.textContent = 'No eligible 2-site layout';
+      this.baselineCapturedEl.textContent = '—';
+      this.baselineUnusedEl.textContent = 'Unavailable';
+      this.baselineUnusedEl.className = 'unused-total';
+      this.baselineNoticeEl.hidden = false;
+      this.baselineNoticeTextEl.textContent = msg;
+
+      this.optimizedAssignmentEl.textContent = 'No eligible 2-site layout';
+      this.optimizedCapturedEl.textContent = '—';
+      this.optimizedUnusedEl.textContent = 'Unavailable';
+      this.optimizedUnusedEl.className = 'unused-total';
+      this.optimizedPromptEl.hidden = true;
+      this.optimizedNoticeEl.hidden = false;
+      this.optimizedNoticeTextEl.textContent = msg;
+
+      this.updateInspector(roofs, cmp);
+      this.renderMaps(cmp);
+      return;
+    }
+
+    this.baselineNoticeEl.hidden = true;
+    this.optimizedNoticeEl.hidden = true;
+
     const {
       baselinePlayback,
       optimizedPlayback,
       optimizedFinal,
+      baselineAssignment,
       captureDifferencePlaybackM3,
       isTieFinal,
       isTiePlayback,
-    } = comparison;
+    } = cmp;
 
-    // Controls
-    this.rainSlider.value = String(this.state.finalRainfallMm);
-    this.rainValueEl.textContent = `${this.state.finalRainfallMm.toFixed(0)} mm`;
-    this.preset10Btn.classList.toggle('btn--preset-active', this.state.finalRainfallMm === 10);
-    this.preset30Btn.classList.toggle('btn--preset-active', this.state.finalRainfallMm === 30);
+    this.stormStatusEl.textContent = `Storm: ${this.state.playbackRainfallMm.toFixed(1)} / ${this.state.finalRainfallMm.toFixed(0)} mm`;
 
-    this.runStormBtn.textContent = this.state.isPlayingStorm
-      ? 'Running storm…'
-      : this.state.hasPlayedOnce
-        ? 'Replay storm'
-        : 'Run storm';
-    this.optimizeBtn.textContent = this.state.isOptimizedRevealed
-      ? 'Re-optimize placement'
-      : 'Optimize placement';
-
-    // Progress bar & comparison banner
-    const pct =
-      this.state.finalRainfallMm > 0
-        ? (this.state.playbackRainfallMm / this.state.finalRainfallMm) * 100
-        : 0;
-    this.stormProgressFillEl.style.width = `${Math.min(100, Math.max(0, pct))}%`;
-    this.stormProgressTextEl.textContent = `Cumulative rain: ${this.state.playbackRainfallMm.toFixed(1)} / ${this.state.finalRainfallMm.toFixed(0)} mm · Total roof runoff: ${formatM3(baselinePlayback.totalRunoffM3)}`;
-
-    this.deltaBannerEl.className = 'delta-banner';
+    // Comparison delta readout
+    this.deltaReadoutEl.className = 'delta-readout';
     if (!this.state.isOptimizedRevealed) {
-      this.deltaBannerEl.classList.add('delta-banner--masked');
-      this.deltaBannerEl.textContent = 'Run storm or click Optimize placement to compare';
+      this.deltaReadoutEl.classList.add('delta-readout--tie');
+      this.deltaReadoutEl.textContent = 'Optimize to compare';
     } else if (isTieFinal && (!this.state.isPlayingStorm || isTiePlayback)) {
-      this.deltaBannerEl.classList.add('delta-banner--tie');
-      this.deltaBannerEl.textContent = 'Same capture (baseline retained on tie)';
+      this.deltaReadoutEl.classList.add('delta-readout--tie');
+      this.deltaReadoutEl.textContent = 'Same capture';
     } else if (isTiePlayback) {
-      this.deltaBannerEl.classList.add('delta-banner--tie');
-      this.deltaBannerEl.textContent = 'Same capture so far';
+      this.deltaReadoutEl.classList.add('delta-readout--tie');
+      this.deltaReadoutEl.textContent = 'Same capture so far';
     } else {
       const sign = captureDifferencePlaybackM3 >= 0 ? '+' : '';
-      this.deltaBannerEl.textContent = `Difference: ${sign}${formatM3(captureDifferencePlaybackM3)} captured`;
+      this.deltaReadoutEl.textContent = `${sign}${formatM3(captureDifferencePlaybackM3)} vs baseline`;
     }
 
     // Baseline card
     this.baselineAssignmentEl.textContent = `Tanks: ${formatLayoutLabel(baselinePlayback.assignment)}`;
     this.baselineCapturedEl.textContent = formatM3(baselinePlayback.totalCapturedM3);
-    this.baselineUncapturedEl.textContent = formatM3(baselinePlayback.totalUncapturedM3);
+    const baseUnused = formatUnusedCapacity(
+      baselinePlayback.unusedCapacityM3,
+      baselinePlayback.totalCapacityM3,
+    );
+    this.baselineUnusedEl.textContent = baseUnused.text;
+    this.baselineUnusedEl.className = baseUnused.isFull
+      ? 'unused-total unused-total--full'
+      : 'unused-total';
 
     // Optimized card
-    this.optimizedOverlayEl.hidden = this.state.isOptimizedRevealed;
+    this.optimizedPromptEl.hidden = this.state.isOptimizedRevealed;
     if (this.state.isOptimizedRevealed) {
-      const tieNote = isSameLayout(optimizedFinal.assignment, BASELINE_LAYOUT)
+      const tieSuffix = isSameLayout(optimizedFinal.assignment, baselineAssignment)
         ? ' (baseline retained)'
         : '';
-      this.optimizedAssignmentEl.textContent = `Tanks: ${formatLayoutLabel(optimizedPlayback.assignment)}${tieNote}`;
+      this.optimizedAssignmentEl.textContent = `Tanks: ${formatLayoutLabel(optimizedPlayback.assignment)}${tieSuffix}`;
       this.optimizedCapturedEl.textContent = formatM3(optimizedPlayback.totalCapturedM3);
-      this.optimizedUncapturedEl.textContent = formatM3(optimizedPlayback.totalUncapturedM3);
+      const optUnused = formatUnusedCapacity(
+        optimizedPlayback.unusedCapacityM3,
+        optimizedPlayback.totalCapacityM3,
+      );
+      this.optimizedUnusedEl.textContent = optUnused.text;
+      this.optimizedUnusedEl.className = optUnused.isFull
+        ? 'unused-total unused-total--full'
+        : 'unused-total';
     } else {
-      this.optimizedAssignmentEl.textContent = 'Placement hidden until optimized';
+      this.optimizedAssignmentEl.textContent = 'Waiting to optimize';
       this.optimizedCapturedEl.textContent = '—';
-      this.optimizedUncapturedEl.textContent = '—';
+      this.optimizedUnusedEl.textContent = '3 × 40 m³ ready';
+      this.optimizedUnusedEl.className = 'unused-total';
     }
 
-    this.updateInspector(baselinePlayback, optimizedPlayback);
-    this.renderMaps(comparison);
+    this.updateInspector(roofs, cmp);
+    this.renderMaps(cmp);
   }
 
-  private updateInspector(
-    baselineEval: LayoutEvaluation,
-    optimizedEval: LayoutEvaluation,
-  ): void {
+  private updateInspector(roofs: readonly RoofAssumption[], cmp: ComparisonResult): void {
     const roofId = this.state.selectedRoofId;
     const roofConfig = SCENARIO_ROOFS.find((r) => r.id === roofId)!;
-    const baseRoof = baselineEval.roofs[roofId];
-    const optRoof = optimizedEval.roofs[roofId];
+    const isAvailable = this.state.availableByRoof[roofId];
+    const sharePct = Math.round(this.state.sharesByRoof[roofId] * 100);
 
-    for (const id of Object.keys(this.roofTabs) as RoofId[]) {
-      this.roofTabs[id].classList.toggle('roof-tab--active', id === roofId);
+    for (const id of ROOF_ORDER) {
+      const tab = this.roofTabs[id];
+      tab.classList.toggle('roof-tab--active', id === roofId);
+      tab.classList.toggle('roof-tab--excluded', !this.state.availableByRoof[id]);
+      tab.setAttribute('aria-pressed', String(id === roofId));
     }
 
-    this.inspectorTitleEl.textContent = `Roof ${roofId} inspector`;
+    this.inspectorTitleEl.textContent = `Roof ${roofId}`;
     this.inspectorMetaEl.innerHTML = `
-      <span>Footprint ID: <strong>${roofConfig.objectId}</strong></span>
-      <span>Area: <strong>${roofConfig.areaM2.toLocaleString()} m²</strong></span>
-      <span>Playback depth: <strong>${this.state.playbackRainfallMm.toFixed(1)} mm</strong></span>
+      <span>Footprint ID ${roofConfig.objectId}</span>
+      <span>${roofConfig.areaM2.toLocaleString()} m² footprint</span>
+      <span>Storm ${this.state.playbackRainfallMm.toFixed(1)} mm</span>
     `;
 
-    const sharePct = Math.round(this.state.sharesByRoof[roofId] * 100);
+    this.availableCheckbox.checked = isAvailable;
     this.shareSlider.value = String(sharePct);
-    this.shareValueEl.textContent = `${sharePct}%`;
+    this.sharePctEl.textContent = `${sharePct}%`;
 
-    const potentialConnected = baseRoof.runoffM3 * this.state.sharesByRoof[roofId];
-    this.inspectorRunoffEl.textContent = formatM3(baseRoof.runoffM3, 2);
-    this.inspectorConnectedBaselineEl.textContent = formatM3(potentialConnected, 2);
-
-    this.inspectorBaselineBoxEl.innerHTML = this.renderInspectorPlanHTML(
-      'Biggest roofs first',
-      baseRoof,
-    );
-
-    if (this.state.isOptimizedRevealed) {
-      this.inspectorOptimizedBoxEl.innerHTML = this.renderInspectorPlanHTML(
-        'Optimized placement',
-        optRoof,
+    // Show exclusion loss explicitly when selected roof is excluded (or any roof is excluded)
+    const excludedRoofs = roofs.filter((r) => !r.available);
+    if (!isAvailable && cmp.eligible) {
+      const lossInfo = computeExclusionLoss(
+        roofs,
+        roofId,
+        this.state.finalRainfallMm,
+        {
+          runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
+          tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
+        },
       );
+      if (lossInfo && lossInfo.lossM3 > 0.05) {
+        this.exclusionNoteEl.hidden = false;
+        this.exclusionNoteEl.textContent = `${lossInfo.lossM3.toFixed(1)} m³ less than with ${roofId} available`;
+      } else {
+        this.exclusionNoteEl.hidden = false;
+        this.exclusionNoteEl.textContent = `Excluded from placement`;
+      }
+    } else if (excludedRoofs.length > 0 && cmp.eligible) {
+      const firstExcluded = excludedRoofs[0];
+      const lossInfo = computeExclusionLoss(
+        roofs,
+        firstExcluded.id,
+        this.state.finalRainfallMm,
+        {
+          runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
+          tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
+        },
+      );
+      if (lossInfo && lossInfo.lossM3 > 0.05) {
+        this.exclusionNoteEl.hidden = false;
+        this.exclusionNoteEl.textContent = `${firstExcluded.id} excluded: ${lossInfo.lossM3.toFixed(1)} m³ less than with ${firstExcluded.id} available`;
+      } else {
+        this.exclusionNoteEl.hidden = false;
+        this.exclusionNoteEl.textContent = `${excludedRoofs.map((r) => r.id).join(', ')} excluded`;
+      }
     } else {
-      this.inspectorOptimizedBoxEl.innerHTML = `
-        <div class="inspector-plan-title">
-          <span>Optimized placement</span>
-          <span>Not yet revealed</span>
+      this.exclusionNoteEl.hidden = true;
+    }
+
+    // Flow breakdown column
+    if (!cmp.eligible) {
+      const emptyRoof = cmp.emptyEvaluation.roofs[roofId];
+      this.flowBoxEl.innerHTML = `
+        <div class="verify-title">Modeled roof runoff</div>
+        <div class="flow-chain">${emptyRoof.runoffM3.toFixed(2)} m³ roof runoff → 0.00 m³ stored</div>
+        <div class="flow-metrics-row">
+          <span>Needs ≥2 available sites to place tanks</span>
         </div>
-        <p class="inspector-note">Press <strong>Optimize placement</strong> to inspect how tanks reallocate to this roof.</p>
+      `;
+    } else {
+      const baseRoof = cmp.baselinePlayback.roofs[roofId];
+      const optRoof = cmp.optimizedPlayback.roofs[roofId];
+      const primaryPlanName = this.state.isOptimizedRevealed
+        ? 'Optimized placement'
+        : 'Biggest roofs first';
+      const primaryRoof: RoofEvaluation = this.state.isOptimizedRevealed ? optRoof : baseRoof;
+      const secondaryPlanName = this.state.isOptimizedRevealed
+        ? 'Biggest roofs first'
+        : 'Optimized placement';
+      const secondaryRoof: RoofEvaluation = this.state.isOptimizedRevealed ? baseRoof : optRoof;
+
+      const tankText =
+        primaryRoof.tankCount === 0
+          ? '0 tanks'
+          : `${primaryRoof.tankCount} ${primaryRoof.tankCount === 1 ? 'tank' : 'tanks'} (${primaryRoof.capacityM3} m³)`;
+
+      const secondarySummary =
+        !this.state.isOptimizedRevealed
+          ? 'Click Optimize placement to compare optimized roof allocation.'
+          : `${secondaryPlanName}: ${secondaryRoof.tankCount} ${secondaryRoof.tankCount === 1 ? 'tank' : 'tanks'} · ${secondaryRoof.capturedM3.toFixed(2)} m³ captured · ${secondaryRoof.bypassM3.toFixed(2)} m³ bypass · ${secondaryRoof.overflowM3.toFixed(2)} m³ overflow`;
+
+      this.flowBoxEl.innerHTML = `
+        <div class="verify-title">${primaryPlanName} · ${tankText}</div>
+        <div class="flow-chain">
+          ${primaryRoof.runoffM3.toFixed(2)} m³ roof runoff → ${primaryRoof.connectedRunoffM3.toFixed(2)} m³ reaches storage → <span class="val-blue">${primaryRoof.capturedM3.toFixed(2)} m³ captured</span>
+        </div>
+        <div class="flow-metrics-row">
+          <span>Bypass: <span class="val-amber">${primaryRoof.bypassM3.toFixed(2)} m³</span></span>
+          <span>Overflow: <span class="val-amber">${primaryRoof.overflowM3.toFixed(2)} m³</span></span>
+          <span>Uncaptured total: <strong>${primaryRoof.uncapturedM3.toFixed(2)} m³</strong></span>
+        </div>
+        <div class="secondary-plan-line">${secondarySummary}</div>
       `;
     }
 
-    const activeRoof = this.state.isOptimizedRevealed ? optRoof : baseRoof;
-    this.inspectorNoteEl.innerHTML = this.buildInspectorExplanation(activeRoof);
+    // What-to-verify threshold column
+    const threshold = analyzeShareThreshold(
+      roofs,
+      roofId,
+      this.state.finalRainfallMm,
+      {
+        runoffCoefficient: SCENARIO_DEFAULTS.runoffCoefficient,
+        tankCapacityM3: SCENARIO_DEFAULTS.tankCapacityM3,
+      },
+    );
+    this.verifyBoxEl.innerHTML = this.renderVerifyHTML(threshold);
   }
 
-  private renderInspectorPlanHTML(title: string, roof: RoofEvaluation): string {
-    const tankLabel =
-      roof.tankCount === 0
-        ? 'No tanks (0 m³)'
-        : `${roof.tankCount} ${roof.tankCount === 1 ? 'tank' : 'tanks'} (${roof.capacityM3} m³)`;
+  private renderVerifyHTML(insight: ThresholdInsight): string {
+    if (insight.kind === 'insufficient_sites') {
+      return `
+        <div class="verify-title">What to verify</div>
+        <p class="verify-copy">Mark at least two roofs available for installation to evaluate placement thresholds.</p>
+      `;
+    }
+
+    if (insight.kind === 'unavailable') {
+      const lossLine =
+        insight.lossIfExcludedM3 > 0.05
+          ? `Excluding Roof ${insight.roofId} gives <strong>${insight.lossIfExcludedM3.toFixed(1)} m³ less than with ${insight.roofId} available</strong> (${formatLayoutLabel(insight.layoutWithRoofAvailable)} vs ${formatLayoutLabel(insight.layoutCurrent)}).`
+          : `At this storm depth, excluding Roof ${insight.roofId} does not reduce maximum capture.`;
+      return `
+        <div class="verify-title">What to verify</div>
+        <p class="verify-copy">Verify whether Roof ${insight.roofId} is actually unbuildable or leased elsewhere. ${lossLine}</p>
+      `;
+    }
+
+    if (insight.kind === 'no_switch') {
+      return `
+        <div class="verify-title">What to verify</div>
+        <p class="verify-copy">Across 0–100% connectable share at this rainfall, optimal placement remains <strong>${formatLayoutLabel(insight.currentAssignment)}</strong> (${insight.currentTankCount} ${insight.currentTankCount === 1 ? 'tank' : 'tanks'} on Roof ${insight.roofId}).</p>
+        <p class="verify-sub">Derived from 1% solver sweep holding other roofs constant.</p>
+      `;
+    }
+
+    // Threshold case
+    const belowLabel = formatLayoutLabel(insight.belowAssignment);
+    const aboveLabel = formatLayoutLabel(insight.aboveAssignment);
+    const approxLabel =
+      insight.belowMaxPct === 60 && insight.aboveMinPct === 61
+        ? 'about 60%'
+        : `about ${insight.aboveMinPct}%`;
+
+    let headline = `Verify whether ${approxLabel} of roof ${insight.roofId} can feed the tanks.`;
+    let sideDetail = `At ≤${insight.belowMaxPct}%, ${belowLabel} applies; at ≥${insight.aboveMinPct}%, ${aboveLabel} applies.`;
+
+    if (insight.belowTankCount === 1 && insight.aboveTankCount === 2) {
+      sideDetail = `Below that threshold (≤${insight.belowMaxPct}%), the second tank goes to ${insight.secondTankTargetBelow} (${belowLabel}). At ≥${insight.aboveMinPct}%, it moves to ${insight.roofId} (${aboveLabel}).`;
+    } else if (insight.belowTankCount === 2 && insight.aboveTankCount === 1) {
+      sideDetail = `At ≤${insight.belowMaxPct}%, ${belowLabel} applies; above it (≥${insight.aboveMinPct}%), ${aboveLabel} applies.`;
+    }
 
     return `
-      <div class="inspector-plan-title">
-        <span>${title}</span>
-        <span>${tankLabel}</span>
-      </div>
-      <div class="inspector-kv-grid">
-        <div class="kv-item">
-          <span class="kv-label">Modeled capture</span>
-          <span class="kv-val kv-val--cyan">${formatM3(roof.capturedM3, 2)}</span>
-        </div>
-        <div class="kv-item">
-          <span class="kv-label">Connected runoff</span>
-          <span class="kv-val">${formatM3(roof.connectedRunoffM3, 2)}</span>
-        </div>
-        <div class="kv-item">
-          <span class="kv-label">Bypass</span>
-          <span class="kv-val kv-val--amber">${formatM3(roof.bypassM3, 2)}</span>
-        </div>
-        <div class="kv-item">
-          <span class="kv-label">Overflow</span>
-          <span class="kv-val kv-val--amber">${formatM3(roof.overflowM3, 2)}</span>
-        </div>
-      </div>
+      <div class="verify-title">What to verify</div>
+      <p class="verify-copy">${headline} ${sideDetail}</p>
+      <p class="verify-sub">Approximate 1% solver sweep at current rainfall &amp; availability.</p>
     `;
   }
 
-  private buildInspectorExplanation(roof: RoofEvaluation): string {
-    const sharePct = Math.round(roof.connectableShare * 100);
-    if (roof.tankCount === 0) {
-      return `With <strong>0 tanks</strong> assigned, all <strong>${formatM3(roof.runoffM3, 2)}</strong> of modeled runoff from Roof ${roof.id} is uncaptured bypass.`;
-    }
-    if (roof.overflowM3 > 0.005) {
-      return `<strong>${sharePct}%</strong> connectable routes <strong>${formatM3(roof.connectedRunoffM3, 2)}</strong> into <strong>${roof.capacityM3} m³</strong> of storage, filling tanks to <strong>${formatM3(roof.capturedM3, 2)}</strong> with <strong>${formatM3(roof.overflowM3, 2)}</strong> overflow and <strong>${formatM3(roof.bypassM3, 2)}</strong> bypass.`;
-    }
-    return `<strong>${sharePct}%</strong> connectable routes <strong>${formatM3(roof.connectedRunoffM3, 2)}</strong> into <strong>${roof.capacityM3} m³</strong> of storage; all connected flow is captured with <strong>${formatM3(roof.bypassM3, 2)}</strong> unconnectable bypass.`;
-  }
+  private renderMaps(precomputed?: ComparisonResult): void {
+    const cmp = precomputed ?? this.evaluateCurrent();
+    const now = performance.now();
 
-  private renderMaps(precomputed?: ComparisonEvaluation): void {
-    const comparison = precomputed ?? this.evaluateCurrent();
+    if (!cmp.eligible) {
+      this.baselineCanvas.render({
+        layout: cmp.emptyEvaluation,
+        hasValidPlan: false,
+        selectedRoofId: this.state.selectedRoofId,
+        hoveredRoofId: this.state.hoveredRoofId,
+        tankMoveTransition: null,
+        isPlayingStorm: false,
+        animClockMs: now,
+      });
+      this.optimizedCanvas.render({
+        layout: cmp.emptyEvaluation,
+        hasValidPlan: false,
+        selectedRoofId: this.state.selectedRoofId,
+        hoveredRoofId: this.state.hoveredRoofId,
+        tankMoveTransition: null,
+        isPlayingStorm: false,
+        animClockMs: now,
+      });
+      return;
+    }
 
     this.baselineCanvas.render({
-      layout: comparison.baselinePlayback,
+      layout: cmp.baselinePlayback,
+      hasValidPlan: true,
       selectedRoofId: this.state.selectedRoofId,
       hoveredRoofId: this.state.hoveredRoofId,
       tankMoveTransition: null,
+      isPlayingStorm: this.state.isPlayingStorm,
+      animClockMs: now,
     });
 
     this.optimizedCanvas.render({
       layout: this.state.isOptimizedRevealed
-        ? comparison.optimizedPlayback
-        : comparison.baselinePlayback,
+        ? cmp.optimizedPlayback
+        : cmp.baselinePlayback,
+      hasValidPlan: true,
+      hideTanks: !this.state.isOptimizedRevealed,
       selectedRoofId: this.state.selectedRoofId,
       hoveredRoofId: this.state.hoveredRoofId,
       tankMoveTransition: this.state.tankMoveTransition,
-      dimmed: !this.state.isOptimizedRevealed,
+      isPlayingStorm: this.state.isPlayingStorm,
+      animClockMs: now,
     });
   }
 }
